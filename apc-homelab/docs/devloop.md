@@ -1,60 +1,86 @@
 # devloop
 
-Every 30 minutes, `devloop` checks one GitHub Project and runs Claude Code on stories that need work. You plan with Claude in a normal chat, it creates the issues, and devloop takes it from there. You only step in when a story asks you a question and when a feature is ready to merge into `main`.
+Every 30 minutes, `devloop` checks one Todoist project. It refines rough tasks into specs, writes the code, has a separate Claude session review it, fixes what the review finds, and opens a PR into `develop`. You review the PR and merge it into `develop`, run the app, and merge `develop` into `main` when you release. devloop never merges anything.
+
+## The board
+
+devloop reads the Todoist **sections** (columns) of one project. The section names are set in `devloop_sections` and must match the board exactly.
+
+```
+MVP Backlog ──refine──▶ Ready ──code, review, fix──▶ Review ──you merge to develop──▶ (still Review)
+     ▲                    │                            │                                  │
+     │                    └─ coded in the same run ─▶ In Progress while it works           └─ develop → main ─▶ Live Production
+     └──── question, failure, or PR closed without merging
+```
+
+`v1 Backlog`, `v2 Backlog` and any other section are never touched. Drag a task into **MVP Backlog** when you want it worked on.
+
+**Review** holds a task from the moment its PR opens until the code is released. It means "the next move is yours": review the PR, merge it, run it, release it. A task moves to **Live Production** only once its PR's merge commit is on `main`.
+
+There are no labels. **"Needs your attention" means the task is in MVP Backlog and the newest comment on it is devloop's.** devloop's comments start with `🤖 devloop:`. It skips a backlog task while that comment is the newest, so it never asks twice. To answer, **add a comment**. The next run sees your reply and refines again.
 
 ## What it does each run
 
-```
-Status:  Needs refinement ──refine──▶ Ready ──implement──▶ In progress ──▶ In review ──PR merged──▶ Done
-                 │                      │                                      │
-                 └──── question ───▶ Needs human ◀──── question / 2 failures ──┘
-                       (@mentions you; you answer, then set Status back)
-```
+1. **Sync.** For each task in Review, find the PR from `claude/task-<id>`.
+   - Open: nothing.
+   - Merged into `develop`: one comment, "Merged into develop". The task stays in Review until `develop` reaches `main`. Tasks that depend on it can start now, since new work branches from `develop`.
+   - Merged commit is on `main`: comment, and move to Live Production.
+   - Closed without merging, or no PR at all: back to MVP Backlog with a comment.
+2. **Refine** (up to 3 per run). MVP Backlog tasks where you have the last word, or nobody has commented. Claude reads the repo read-only and writes the spec: context, acceptance criteria, implementation notes, test plan, dependencies, out of scope, size. devloop writes it into the task description and keeps your original text under `## Original request`. Fully specified → Ready. Something unknown → a comment with numbered questions, each with a suggested default; the task stays in MVP Backlog.
+3. **Implement** (1 per run). Ready tasks whose `## Dependencies` are done, including tasks refined a moment ago. For each:
+   1. **Code.** A fresh worktree off `develop` (created from `main` the first time). Claude edits and runs the repo's tests. devloop commits.
+   2. **Review.** A separate, fresh Claude session reads the diff against `develop`, the spec, `CLAUDE.md` and `REVIEW.md`, and returns findings by severity. It can read and run `git diff/log/show`, but it can't edit anything.
+   3. **Fix.** If the review asks for changes (any medium or high finding), another fresh session fixes them and devloop commits the fix. Steps 2 and 3 repeat up to `devloop_max_review_rounds` times (default 2). The last round's fixes are not reviewed again, and the PR says so.
+   4. **PR.** devloop pushes `claude/task-<id>` and opens a PR into `develop`. The description holds what was built plus an **Automated review** section: each round, its findings, and what the fix did. The task moves to Review with the PR link as a comment.
 
-1. **Sync.** For each story In review, find the PR from `claude/issue-<n>`. Merged → Done, and the issue is closed. GitHub only closes issues for merges into the default branch, so devloop does it. Closed without merging → Needs human.
-2. **Implement** (1 per run). Ready stories whose `## Dependencies` are all closed. devloop makes a fresh worktree from the story's epic branch and runs Claude, which edits code and runs tests. devloop then commits, pushes `claude/issue-<n>` and opens a PR into the epic branch. The PR opening starts your CI and Claude review workflows, the same as newsletter2paper's.
-3. **Refine** (up to 3 per run). Claude reads the repo read-only and writes the spec: context, acceptance criteria, implementation notes, test plan, dependencies, out of scope, size. devloop puts the spec in the issue body and keeps your original text in a collapsed section. Fully specified → Ready. Something unknown → a comment that @mentions you with numbered questions, each with a suggested default → Needs human.
+   If a review or fix session fails, the PR still opens and says what didn't finish. The code is written, and you review it anyway.
 
-Each Claude run is a new session, so the issue has to carry everything. If a run fails, the story goes back to its previous status and devloop stops for that half hour, which keeps usage limits from draining. After 2 failures, the story goes to Needs human with the error.
+Each Claude run is a new session, so the task has to carry everything. If a coding run fails, devloop puts the task back and stops for that half hour, which keeps usage limits from draining. After 2 failures it comments with the error and the run folder, and leaves the task in MVP Backlog.
 
-Stories with no **Epic branch** value get PRs into the default branch. You merge those yourself. If the epic branch doesn't exist yet, devloop creates it from the default branch.
+**Dependencies.** Refine writes `todoist:<id>` lines under `## Dependencies`, using ids it is shown for the other tasks on the board. A task is skipped while a dependency is still on the board and is neither in Live Production nor merged into `develop`.
+
+Subtasks are ignored. Put what a task needs in its own description.
+
+## Releasing
+
+1. Review the PR on GitHub. Merge it into `develop` (any merge method).
+2. Pull `develop`, run it, check it.
+3. Open a PR from `develop` into `main` and merge it with a **merge commit**, not a squash. devloop decides a task is released by asking GitHub whether the PR's merge commit is an ancestor of `main`. A squash-merge of `develop` rewrites the commits, so tasks would stay in Review.
 
 ## Boundaries
 
 - Runs as its own `builder` user. It has no sudo and no access to the vaults.
-- Claude never gets the GitHub token. The token is a root-only file that systemd passes to the service. devloop uses it for git and API calls and starts Claude with a clean environment. Claude writes `result.json`, and devloop does the GitHub writes.
-- Refine runs have no shell: read, search, and write `result.json` only. Implement runs can edit the worktree and run a fixed list of build and test commands (`allowed_bash` in `devloop.py`). devloop refuses any change to `.github/`, `CLAUDE.md`, `CODEOWNERS` or `.env*`.
-- Only issues opened by `devloop_trusted_authors`, and only comments from them, reach Claude. That matters for public repos, where anyone can comment.
-- **Not a boundary:** an implement run executes the app's npm scripts as `builder`. A Claude run could read anything `builder` can read, and in principle that includes the running service's copy of the token. Keep the token scoped to the app repos, and rely on the rules on `main` (below) as the real gate.
+- Claude never gets the GitHub or Todoist tokens. They are root-only files that systemd passes to the service. devloop uses them for git, GitHub and Todoist calls, and starts Claude with a clean environment. Claude writes `result.json`, and devloop does all the writes.
+- Refine runs have no shell: read, search, and write `result.json` only. Review runs can additionally run `git diff`, `log`, `show` and `status`. Implement and fix runs can edit the worktree and run a fixed list of build and test commands (`allowed_bash` in `devloop.py`). devloop refuses any change to `.github/`, `CLAUDE.md`, `CODEOWNERS` or `.env*`.
+- devloop refuses to run if the Todoist project is shared, unless `devloop_trusted_uids` lists who it may take instructions from. Anyone who can comment on a task can steer Claude, so keep the project private to you.
+- **Not a boundary:** an implement run executes the app's npm scripts as `builder`. A Claude run could read anything `builder` can read, and in principle that includes the running service's copy of the tokens. A Todoist API token has your whole account's access, since Todoist can't scope tokens. If that worries you, make a separate Todoist account, share only the Questward project with it, use its token, and set `devloop_trusted_uids` to your user id. Scope the GitHub token to the one repo, and rely on the rules on `develop` and `main` as the real gate.
+- **Protect both branches** in GitHub (require a PR, require the "Tests passed" check, no force pushes). devloop only pushes to `claude/task-*` branches, and it creates `develop` once if it is missing.
 
 ## Setup
 
-### 1. A bot account (recommended)
+### 1. GitHub token
 
-Create a second GitHub account, for example `youruser-bot`. Add it as a collaborator with write access on each app repo and on the Project.
+Create a **fine-grained** token for the account that will open PRs (your own, or a bot account). Resource owner: `Minimap-Studio`. Repository access: **only** `Questward`. Permissions: Contents **read and write**, Pull requests **read and write**, Metadata read. If the organization requires approval for fine-grained tokens, an owner approves it once.
 
-Why: GitHub doesn't notify you about mentions in your own comments, and it doesn't let you approve your own PRs. With your own token, you'd never get pinged, and a rule requiring your approval on `main` would block every epic PR.
+A separate bot account is optional. It matters if a branch rule on `develop` requires someone else to approve PRs, since GitHub doesn't let you approve your own.
 
-### 2. Token
+The repo's CI and Claude PR review workflows must run on PRs **into `develop`**, not only into `main`. Check the `branches:` filter in each workflow.
 
-On the bot account, create a **classic** personal access token with the `repo` and `project` scopes. Fine-grained tokens can't write to Projects owned by a personal account. For a Project owned by an organization, a fine-grained token with the repos plus Projects read and write works.
+### 2. Todoist token
 
-On the server:
+Todoist → Settings → Integrations → Developer → API token.
+
+### 3. Install both on the server
+
 ```bash
 read -rsp 'GitHub token: ' T && printf '%s' "$T" | sudo install -m 600 -o root -g root /dev/stdin /etc/devloop/github-token; unset T; echo
+read -rsp 'Todoist token: ' T && printf '%s' "$T" | sudo install -m 600 -o root -g root /dev/stdin /etc/devloop/todoist-token; unset T; echo
 ```
-
-### 3. Project fields
-
-In the GitHub Project:
-- **Status** (single select) needs these options: `Needs refinement`, `Needs human`, `Ready`, `In progress`, `In review`, `Done`. Rename them in `devloop_status` if you prefer other names.
-- **Epic branch** (text), for example `feature/billing`.
-
-Phase, Track and Size fields are for you and the planning chat. devloop ignores them.
+(Run the playbook in step 4 first if `/etc/devloop` doesn't exist yet.)
 
 ### 4. Vars and run
 
-Edit the `devloop_*` lines in `group_vars/all.yml`: project owner and number, your login, trusted authors, git identity. Then:
+`group_vars/all.yml` already points at the Questward project and repo. Check `devloop_git_name` and `devloop_git_email`, then:
 ```bash
 ansible-playbook site.yml --tags users,devloop --ask-become-pass
 ```
@@ -71,22 +97,26 @@ Follow the login prompt, then type `/exit`.
 ```bash
 sudo systemd-run --wait --pipe -p User=builder -p StateDirectory=devloop \
   -p LoadCredential=github-token:/etc/devloop/github-token \
+  -p LoadCredential=todoist-token:/etc/devloop/todoist-token \
   /usr/local/bin/devloop --dry-run
 ```
-It prints the counts per status and what it would run. Then set `start_devloop: true` and re-run `--tags devloop`.
+It prints the task count per section and what it would do. Delete or move any placeholder tasks out of MVP Backlog first, because devloop will try to refine every task there. Then set `start_devloop: true` and re-run `--tags devloop`.
 
 ## Day to day
 
 - Start a run now: `sudo systemctl start devloop.service`
 - Log: `journalctl -u devloop -n 100`
-- Each Claude run's prompt, output and result: `/var/lib/devloop/runs/` (kept 30 days)
+- Each Claude run's prompt, output and result (code, review and fix sessions each get a folder): `/var/lib/devloop/runs/` (kept 30 days)
 - Pause: `sudo systemctl stop devloop.timer`
-- Answering a question: reply in the issue, then set Status to `Needs refinement`. The next refine reads your reply.
-- Throughput: at most 1 implement and 3 refines per 30 minutes (`devloop_max_*`). Raise slowly; the usage limits are shared with your own Claude use.
+- Answering a question: add a comment on the task. Nothing else.
+- Sending a task back for more work: move it to MVP Backlog and add a comment (even "go"), since devloop waits while its own comment is the newest.
+- Throughput: at most 1 implement and 3 refines per 30 minutes (`devloop_max_*`). One implement is up to 5 Claude sessions (code, then up to 2 review and 2 fix), and the usage limits are shared with your own Claude use. Lower `devloop_max_review_rounds` to 1 to cut that.
 
 ## Not verified
 
-The test in this session ran devloop against a fake GitHub, a local git remote and a stand-in `claude` binary. It has not run against real GitHub or real Claude Code. Check these on the first real run:
-- The `claude` flags: `--tools`, `--allowedTools`, `--disallowedTools`, `--permission-mode dontAsk`, `--strict-mcp-config`. They match the flags `brain-run` uses.
-- That a classic token on the bot account can update the Project's Status field.
+The test ran devloop against a fake Todoist, a fake GitHub, a local git remote and stand-in `claude` sessions, and covered refine, ask and reply, code, review, fix, a crashing review session, dependencies, merge into `develop`, release to `main`, closed PR and repeated failure. It has not run against real Todoist, GitHub or Claude Code. Check these on the first real run:
+- The Todoist calls match the API v1 docs (`/api/v1`): `POST /tasks/{id}/move` with `section_id`, `POST /comments`, the `results`/`next_cursor` paging, and an `is_shared` field on the project. If devloop exits with an HTTP 4xx, the first line of the error says which call.
+- The GitHub compare call (`/compare/main...<sha>`, status `behind` or `identical`) is what marks a task as released.
+- The `claude` flags: `--tools`, `--allowedTools`, `--disallowedTools`, `--permission-mode dontAsk`, `--strict-mcp-config`. They match the flags `brain-run` uses. The review run is the first to give Claude `Bash` with only read-only `git` patterns, so check that `git diff` works there.
+- That a fine-grained token can open PRs and push branches on Questward.
 - That `npm ci` and the test commands in `allowed_bash` are enough for your apps. Add patterns to `DEFAULTS["allowed_bash"]` in `devloop.py` if Claude reports a blocked command.

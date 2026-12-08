@@ -1,5 +1,5 @@
 ---
-# devloop: every 30 minutes, check a GitHub Project and run Claude Code on stories that
+# devloop: every 30 minutes, check a Todoist project and run Claude Code on tasks that
 # need refining or are ready to implement. Runs as its own user, with no access to the vaults.
 # Manual steps (token, Claude login, project setup) are in docs/devloop.md.
 
@@ -73,24 +73,28 @@
     daemon_reload: true
   when: devloop_units is changed
 
-# You create this file by hand (docs/devloop.md). systemd passes it to the service as a
-# credential; it is never in the repo or the Ansible vars.
-- name: Is the GitHub token in place?
+# You create these two files by hand (docs/devloop.md). systemd passes them to the service as
+# credentials; they are never in the repo or the Ansible vars.
+- name: Are the token files in place?
   ansible.builtin.stat:
-    path: /etc/devloop/github-token
-  register: devloop_token
+    path: "/etc/devloop/{{ item }}"
+  loop: [github-token, todoist-token]
+  register: devloop_tokens
 
-- name: Warn when the token is missing
+- name: Warn when a token is missing
   ansible.builtin.debug:
-    msg: "devloop: /etc/devloop/github-token is missing, so the timer stays off. See docs/devloop.md."
-  when: not devloop_token.stat.exists
+    msg: "devloop: /etc/devloop/{{ item.item }} is missing, so the timer stays off. See docs/devloop.md."
+  loop: "{{ devloop_tokens.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
 
 - name: Run devloop every 30 minutes
   ansible.builtin.systemd:
     name: devloop.timer
     enabled: true
     state: started
-  when: start_devloop | bool and devloop_token.stat.exists
+  when: start_devloop | bool and devloop_tokens.results | map(attribute='stat.exists') | min
 
 - name: Stop the timer when devloop is switched off
   ansible.builtin.systemd:
