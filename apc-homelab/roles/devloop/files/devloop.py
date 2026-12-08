@@ -88,6 +88,7 @@ DEFAULTS = {
     "extra_context": "",
     "allowed_bash": [
         "npm ci", "npm install:*", "npm run:*", "npm test:*",
+        "npm --prefix ui ci", "npm --prefix ui install:*", "npm --prefix ui run:*", "npm --prefix ui test:*",
         "npx vitest:*", "npx tsc:*", "npx eslint:*", "npx prettier:*", "npx playwright:*",
         "pytest:*", "python -m pytest:*", "pip install -r:*",
         "go test:*", "go vet:*", "go build:*",
