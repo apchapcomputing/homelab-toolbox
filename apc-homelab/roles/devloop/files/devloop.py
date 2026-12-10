@@ -829,7 +829,7 @@ def review_passes_for(passes: list[str], paths: list[str]) -> list[str]:
     ops = re.compile(r"(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Dockerfile|"
                      r"docker-compose[^/]*|vercel\.json|next\.config\.[^/]+|requirements[^/]*\.txt|"
                      r"pyproject\.toml|go\.mod|[^/]*\.sql)$|(^|/)(migrations|prisma|supabase|infra)/")
-    ui = re.compile(r"\.(tsx|jsx|vue|svelte|css|scss|html|mdx)$|(^|/)(components|app|pages|styles|public)/")
+    ui = re.compile(r"\.(tsx|jsx|vue|svelte|css|scss|html|mdx)$|(^|/)(components|pages|styles|public)/")
     out = []
     for p in passes:
         if p == "devops" and not any(ops.search(x) for x in paths):
