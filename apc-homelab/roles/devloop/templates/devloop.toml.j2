@@ -17,15 +17,45 @@ epic_field = "Epic branch"
 workdir = "/var/lib/devloop"
 claude_bin = "{{ devloop_claude_bin }}"
 
-# Per 30-minute run. Subscription limits are shared with your normal Claude use.
+# Per cycle (build cycles every build_poll_min). Subscription limits are shared with your own Claude use.
 max_refine_per_run = {{ devloop_max_refine }}
 max_implement_per_run = {{ devloop_max_implement }}
 max_failures = 2
 refine_timeout_min = 20
 implement_timeout_min = {{ devloop_implement_timeout_min }}
 
-# Turn on only once feature/* branches require the CI check, or PRs merge before CI runs.
+# Story PRs merge into their epic branch once every check on them is green and no review
+# asks for changes. A PR with no checks at all waits, so add CI to the app repo first.
+# stack_epic: one story per epic at a time, so each story starts from the last one's code.
 auto_merge_epic = {{ devloop_auto_merge_epic | bool | lower }}
+stack_epic = {{ devloop_stack_epic | bool | lower }}
+
+# Single-select Project field. Refine and build only take stories set to night_value.
+# Leave the field out of the Project to work on every story.
+night_field = {{ devloop_night_field | to_json }}
+night_value = {{ devloop_night_value | to_json }}
+
+# Schedule: the timers start refine, build and summary at these local times.
+timezone = {{ devloop_timezone | to_json }}
+build_until = {{ devloop_build_until | to_json }}
+build_poll_min = {{ devloop_build_poll_min }}
+
+# Telegram (docs/devloop.md). The bot token is the systemd credential 'telegram-token'.
+telegram_chat_id = {{ devloop_telegram_chat_id | int }}
+telegram_user_id = {{ devloop_telegram_user_id | int }}
+
+# Local model through Ollama. Empty ollama_url = Claude (Pro) for everything.
+# local_modes: which passes use it. local_implement_sizes: stories it implements on the first
+# try; a failed local try goes to Claude.
+ollama_url = {{ devloop_ollama_url | to_json }}
+ollama_model = {{ devloop_ollama_model | to_json }}
+local_modes = {{ devloop_local_modes | to_json }}
+local_implement_sizes = {{ devloop_local_implement_sizes | to_json }}
+
+# Read-only reviews after implement, before the commit. devops runs only when deploy or
+# dependency files change, ux only when UI files change. Findings get review_fix_rounds fix runs.
+review_passes = {{ devloop_review_passes | to_json }}
+review_fix_rounds = {{ devloop_review_fix_rounds }}
 
 git_name = {{ devloop_git_name | to_json }}
 git_email = {{ devloop_git_email | to_json }}
