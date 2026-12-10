@@ -46,7 +46,7 @@ claude_headless_settings: /etc/brain/claude-headless.json
 claude_rc_dir: /home/agent/homelab-toolbox
 claude_rc_name: "{{ host_short }}"
 
-# devloop: every 30 minutes, refine and implement stories from a GitHub Project (docs/devloop.md).
+# devloop: refine at 6 PM, build 11 PM to 7 AM, summary at 7:30 AM, from a GitHub Project (docs/devloop.md).
 devloop_user: builder     # its own user: no vault access, no sudo
 devloop_claude_bin: "/home/{{ devloop_user }}/.local/bin/claude"
 start_devloop: false      # after the token file exists and `claude` is logged in as the devloop user
@@ -62,12 +62,29 @@ devloop_status:
   working: In progress
   review: In review
   done: Done
-devloop_interval_min: 30
+devloop_timezone: America/New_York
+devloop_refine_at: "18:00"
+devloop_build_at: "23:00"
+devloop_build_until: "07:00"
+devloop_summary_at: "07:30"
+devloop_inbox_every_min: 15   # Telegram answers and feedback in the day; no Claude
+devloop_build_poll_min: 10
 devloop_max_refine: 3
 devloop_max_implement: 1
 devloop_implement_timeout_min: 90
-devloop_timeout_sec: 10800
-devloop_auto_merge_epic: false
+devloop_timeout_sec: 32400       # 9 h: the build loop ends itself at devloop_build_until
+devloop_auto_merge_epic: true    # merge green story PRs into the epic; never into main
+devloop_stack_epic: true
+devloop_night_field: Night
+devloop_night_value: Tonight
+devloop_telegram_chat_id: 0      # docs/devloop.md, "Telegram"
+devloop_telegram_user_id: 0
+devloop_ollama_url: ""           # e.g. http://<gpu-pc tailscale name>:11434
+devloop_ollama_model: ""         # a tool-calling model with 64k+ context, e.g. qwen3.5
+devloop_local_modes: [triage, review]
+devloop_local_implement_sizes: [S]
+devloop_review_passes: [qe, prodsec, devops, ux]
+devloop_review_fix_rounds: 1
 devloop_git_name: devloop
 devloop_git_email: youruser-bot@users.noreply.github.com
 devloop_extra_context: >-

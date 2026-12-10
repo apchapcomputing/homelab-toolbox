@@ -1,0 +1,25 @@
+# Managed by Ansible (apc-homelab).
+# One unit, four modes: devloop@refine, devloop@build, devloop@summary, devloop@inbox.
+# The timers in this role start them; `systemctl start devloop@build` runs one by hand.
+[Unit]
+Description=devloop %i: GitHub Project stories with Claude Code
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User={{ devloop_user }}
+# /var/lib/devloop: repo clones, worktrees, run logs, state.json. Owned by the devloop user.
+StateDirectory=devloop
+StateDirectoryMode=0750
+# The token files stay root-only. systemd hands the service a private copy.
+LoadCredential=github-token:/etc/devloop/github-token
+{% if devloop_telegram_token.stat.exists | default(false) -%}
+LoadCredential=telegram-token:/etc/devloop/telegram-token
+{% endif -%}
+Environment=PATH=/home/{{ devloop_user }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/devloop --config /etc/devloop/config.toml --mode %i
+# build loops until {{ devloop_build_until }}; the others finish in minutes. A second mode that
+# starts while one runs exits at once (lock file), so overlaps are harmless.
+TimeoutStartSec={{ devloop_timeout_sec }}
+Nice=10

@@ -1,6 +1,6 @@
 ---
-# devloop: every 30 minutes, check a GitHub Project and run Claude Code on stories that
-# need refining or are ready to implement. Runs as its own user, with no access to the vaults.
+# devloop: refine at 6 PM, build overnight, summary in the morning, from a GitHub Project.
+# Telegram answers and feedback are read every few minutes in between. Runs as its own user, with no access to the vaults.
 # Manual steps (token, Claude login, project setup) are in docs/devloop.md.
 
 - name: Build tools for app repos (git, Node, npm)
@@ -56,46 +56,75 @@
     group: root
     mode: "0644"
 
-- name: Service and 30-minute timer
-  ansible.builtin.template:
-    src: "{{ item }}.j2"
-    dest: "/etc/systemd/system/{{ item }}"
-    owner: root
-    group: root
-    mode: "0644"
-  loop:
-    - devloop.service
-    - devloop.timer
-  register: devloop_units
-
-- name: Reload systemd
-  ansible.builtin.systemd:
-    daemon_reload: true
-  when: devloop_units is changed
-
-# You create this file by hand (docs/devloop.md). systemd passes it to the service as a
-# credential; it is never in the repo or the Ansible vars.
+# You create these files by hand (docs/devloop.md). systemd passes them to the service as
+# credentials; they are never in the repo or the Ansible vars.
 - name: Is the GitHub token in place?
   ansible.builtin.stat:
     path: /etc/devloop/github-token
   register: devloop_token
 
+- name: Is the Telegram bot token in place?
+  ansible.builtin.stat:
+    path: /etc/devloop/telegram-token
+  register: devloop_telegram_token
+
 - name: Warn when the token is missing
   ansible.builtin.debug:
-    msg: "devloop: /etc/devloop/github-token is missing, so the timer stays off. See docs/devloop.md."
+    msg: "devloop: /etc/devloop/github-token is missing, so the timers stay off. See docs/devloop.md."
   when: not devloop_token.stat.exists
 
-- name: Run devloop every 30 minutes
-  ansible.builtin.systemd:
-    name: devloop.timer
-    enabled: true
-    state: started
-  when: start_devloop | bool and devloop_token.stat.exists
-
-- name: Stop the timer when devloop is switched off
+# The first version ran every 30 minutes from devloop.timer. The schedule below replaces it.
+- name: Stop the old 30-minute timer
   ansible.builtin.systemd:
     name: devloop.timer
     enabled: false
     state: stopped
+  failed_when: false
+
+- name: Remove the old 30-minute units
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop: [devloop.timer, devloop.service]
+  register: devloop_old_units
+
+- name: Service (one template unit, one instance per mode)
+  ansible.builtin.template:
+    src: devloop@.service.j2
+    dest: /etc/systemd/system/devloop@.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: devloop_service
+
+- name: Timers
+  ansible.builtin.template:
+    src: devloop-mode.timer.j2
+    dest: "/etc/systemd/system/devloop-{{ item.mode }}.timer"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ devloop_schedule }}"
+  register: devloop_timers
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: devloop_service is changed or devloop_timers is changed or devloop_old_units is changed
+
+- name: Start the timers
+  ansible.builtin.systemd:
+    name: "devloop-{{ item.mode }}.timer"
+    enabled: true
+    state: started
+  loop: "{{ devloop_schedule }}"
+  when: start_devloop | bool and devloop_token.stat.exists
+
+- name: Stop the timers when devloop is switched off
+  ansible.builtin.systemd:
+    name: "devloop-{{ item.mode }}.timer"
+    enabled: false
+    state: stopped
+  loop: "{{ devloop_schedule }}"
   when: not (start_devloop | bool)
   failed_when: false

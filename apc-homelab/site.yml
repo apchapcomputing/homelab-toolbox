@@ -28,7 +28,7 @@
     - role: backup
       tags: [backup]
 
-- name: devloop (Claude Code on GitHub Project stories, every 30 minutes)
+- name: devloop (Claude Code builds GitHub Project stories overnight)
   hosts: homelab
   become: true
   roles:

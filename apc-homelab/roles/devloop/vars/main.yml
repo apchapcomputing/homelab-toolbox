@@ -1,0 +1,15 @@
+---
+# When each mode runs. Times are local to devloop_timezone (group_vars/all.yml).
+devloop_schedule:
+  - mode: refine
+    when: spec tonight's stories so questions arrive before bed
+    calendar: "*-*-* {{ devloop_refine_at }}:00 {{ devloop_timezone }}"
+  - mode: build
+    when: "build until {{ devloop_build_until }}"
+    calendar: "*-*-* {{ devloop_build_at }}:00 {{ devloop_timezone }}"
+  - mode: summary
+    when: morning summary on Telegram
+    calendar: "*-*-* {{ devloop_summary_at }}:00 {{ devloop_timezone }}"
+  - mode: inbox
+    when: Telegram answers and feedback
+    calendar: "*:0/{{ devloop_inbox_every_min }}"
