@@ -4,7 +4,7 @@ How to take a SaaS app from "here's what I want" to production with Claude doing
 
 This plan builds on the existing kit in this folder (`claude-implement.yml`, `claude-review.yml`, `ci.yml`, `CLAUDE.md`). Section 7 lists what changes.
 
-**Update (2026-12-07):** the task system is now **Todoist**, not GitHub Projects (section 1 below is the original decision and is out of date). Refining and implementing run on the homelab, not in GitHub Actions. The `devloop` service polls the Todoist board's sections every 30 minutes, with no labels (`apc-homelab/docs/devloop.md`). GitHub Actions keeps CI and the Claude PR review. References: UI and landing pages come from ShipFast, and CI plus Claude PR review copy newsletter2paper (`tests.yml` with one required `Tests passed` check, `claude-pr-review.yml`, `REVIEW.md`).
+**Update (2026-12-07):** the task system is now **Todoist**, not GitHub Projects (section 1 below is the original decision and is out of date). Refining and implementing run on the homelab, not in GitHub Actions. The `devloop` service works from the Todoist board's sections, with no labels: it refines in the evening, builds overnight (with QE, prodsec, devops and UX review passes before each PR into `develop`), and sends a morning summary; questions and feedback can also go through Telegram (`apc-homelab/docs/devloop.md`). GitHub Actions keeps CI and the Claude PR review. References: UI and landing pages come from ShipFast, and CI plus Claude PR review copy newsletter2paper (`tests.yml` with one required `Tests passed` check, `claude-pr-review.yml`, `REVIEW.md`).
 
 ## 1. Decision: GitHub Projects, not Todoist
 

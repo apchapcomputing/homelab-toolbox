@@ -1,8 +1,8 @@
 ---
-# devloop: every 30 minutes, check a Todoist project and run Claude Code on tasks that
-# need refining or are ready to implement. Runs as devloop_user (the agent by default); the
-# service unit hides the vaults, ~/.ssh and ~/.config/gh from it.
-# Manual steps (token, Claude login, project setup) are in docs/devloop.md.
+# devloop: refine the Todoist backlog in the evening, build overnight, send a summary in the
+# morning, and read Telegram answers and feedback in between. Runs as devloop_user (the agent by
+# default); the service unit hides the vaults, ~/.ssh and ~/.config/gh from it.
+# Manual steps (tokens, Telegram, Claude login) are in docs/devloop.md.
 
 # bubblewrap and socat are what Claude Code's sandbox runs on; without them every run fails.
 - name: Build tools for app repos (git, Node, npm) and the sandbox
@@ -68,24 +68,7 @@
     mode: "0644"
     force: false
 
-- name: Service and 30-minute timer
-  ansible.builtin.template:
-    src: "{{ item }}.j2"
-    dest: "/etc/systemd/system/{{ item }}"
-    owner: root
-    group: root
-    mode: "0644"
-  loop:
-    - devloop.service
-    - devloop.timer
-  register: devloop_units
-
-- name: Reload systemd
-  ansible.builtin.systemd:
-    daemon_reload: true
-  when: devloop_units is changed
-
-# You create these two files by hand (docs/devloop.md). systemd passes them to the service as
+# You create the token files by hand (docs/devloop.md). systemd passes them to the service as
 # credentials; they are never in the repo or the Ansible vars.
 - name: Are the token files in place?
   ansible.builtin.stat:
@@ -95,23 +78,76 @@
 
 - name: Warn when a token is missing
   ansible.builtin.debug:
-    msg: "devloop: /etc/devloop/{{ item.item }} is missing, so the timer stays off. See docs/devloop.md."
+    msg: "devloop: /etc/devloop/{{ item.item }} is missing, so the timers stay off. See docs/devloop.md."
   loop: "{{ devloop_tokens.results }}"
   loop_control:
     label: "{{ item.item }}"
   when: not item.stat.exists
 
-- name: Run devloop every 30 minutes
-  ansible.builtin.systemd:
-    name: devloop.timer
-    enabled: true
-    state: started
-  when: start_devloop | bool and devloop_tokens.results | map(attribute='stat.exists') | min
+# Optional. Without it devloop runs the same, minus the messages.
+- name: Is the Telegram bot token in place?
+  ansible.builtin.stat:
+    path: /etc/devloop/telegram-token
+  register: devloop_telegram_token
 
-- name: Stop the timer when devloop is switched off
+# The first version ran every 30 minutes from devloop.timer. The schedule below replaces it.
+- name: Stop the old 30-minute timer
   ansible.builtin.systemd:
     name: devloop.timer
     enabled: false
     state: stopped
+  failed_when: false
+
+- name: Remove the old 30-minute units
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop: [devloop.timer, devloop.service]
+  register: devloop_old_units
+
+- name: Service (one template unit, one instance per mode)
+  ansible.builtin.template:
+    src: devloop@.service.j2
+    dest: /etc/systemd/system/devloop@.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: devloop_service
+
+- name: Timers
+  ansible.builtin.template:
+    src: devloop-mode.timer.j2
+    dest: "/etc/systemd/system/devloop-{{ item.mode }}.timer"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ devloop_schedule }}"
+  loop_control:
+    label: "{{ item.mode }}"
+  register: devloop_timers
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: devloop_service is changed or devloop_timers is changed or devloop_old_units is changed
+
+- name: Start the timers
+  ansible.builtin.systemd:
+    name: "devloop-{{ item.mode }}.timer"
+    enabled: true
+    state: started
+  loop: "{{ devloop_schedule }}"
+  loop_control:
+    label: "{{ item.mode }}"
+  when: start_devloop | bool and devloop_tokens.results | map(attribute='stat.exists') | min
+
+- name: Stop the timers when devloop is switched off
+  ansible.builtin.systemd:
+    name: "devloop-{{ item.mode }}.timer"
+    enabled: false
+    state: stopped
+  loop: "{{ devloop_schedule }}"
+  loop_control:
+    label: "{{ item.mode }}"
   when: not (start_devloop | bool)
   failed_when: false

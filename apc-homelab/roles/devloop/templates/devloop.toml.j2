@@ -10,7 +10,7 @@ trusted_uids = {{ devloop_trusted_uids | to_json }}
 workdir = "/var/lib/devloop"
 claude_bin = "{{ devloop_claude_bin }}"
 
-# Per 30-minute run. Subscription limits are shared with your normal Claude use.
+# Per run, or per build cycle (every build_poll_min). Subscription limits are shared with your own Claude use.
 max_refine_per_run = {{ devloop_max_refine }}
 max_implement_per_run = {{ devloop_max_implement }}
 max_failures = 2
@@ -21,9 +21,28 @@ implement_timeout_min = {{ devloop_implement_timeout_min }}
 # run the result, and merge this branch into the default branch to release.
 base_branch = "{{ devloop_base_branch }}"
 
-# Fresh Claude sessions review each change and fix what they find, before the PR is opened.
-# 0 turns the self-review off.
+# Read-only reviewers check each change before the PR opens, and a fresh session fixes what they
+# find, up to max_review_rounds times. devops runs only when deploy or dependency files change,
+# ux only when UI files change. 0 rounds, or an empty list, turns the review off.
 max_review_rounds = {{ devloop_max_review_rounds }}
+review_passes = {{ devloop_review_passes | to_json }}
+
+# Schedule: the timers start refine, build and summary. build stops at build_until.
+timezone = {{ devloop_timezone | to_json }}
+build_until = {{ devloop_build_until | to_json }}
+build_poll_min = {{ devloop_build_poll_min }}
+
+# Telegram (docs/devloop.md). The bot token is the systemd credential 'telegram-token'.
+telegram_chat_id = {{ devloop_telegram_chat_id | int }}
+telegram_user_id = {{ devloop_telegram_user_id | int }}
+
+# Local model through Ollama. Empty ollama_url = Claude for everything.
+# local_modes: which runs use it. local_implement_sizes: tasks it codes on the first try;
+# a failed local try goes to Claude.
+ollama_url = {{ devloop_ollama_url | to_json }}
+ollama_model = {{ devloop_ollama_model | to_json }}
+local_modes = {{ devloop_local_modes | to_json }}
+local_implement_sizes = {{ devloop_local_implement_sizes | to_json }}
 
 # Hidden from Claude runs, on top of the home folder and the token folders.
 hidden_paths = {{ [vault_root] | to_json }}

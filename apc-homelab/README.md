@@ -15,7 +15,7 @@ your PC (Ansible)  --ssh-->  rhel10-dell
                               ├─ obsidian   Node, the ob client, the obsidian group, one sync service per vault
                               ├─ agent      Claude Code, forced-command SSH key, daily snapshot
                               ├─ backup     weekly fast-forward push to GitHub, run as the admin user
-                              └─ devloop    every 30 min: Claude refines and implements Todoist tasks
+                              └─ devloop    Todoist tasks: 6 PM refine, 11 PM-7 AM build, 7:30 AM summary
 ```
 
 ## Who can do what
@@ -118,7 +118,7 @@ A fourth container in the pod turns a URL into a raw clipping note (captions, or
 
 Claude Remote Control can run as a systemd service so it survives closed terminals, crashes and reboots, and keeps a debug log. Set `start_claude_rc: true` once `claude` is logged in as the agent. See [docs/claude-remote-control.md](docs/claude-remote-control.md).
 
-devloop checks a Todoist project every 30 minutes and runs Claude Code on tasks to refine or implement, opening PRs on GitHub. It needs a GitHub token, a Todoist token and the agent's Claude login, then `start_devloop: true`. See [docs/devloop.md](docs/devloop.md).
+devloop works through Todoist boards with Claude Code: it refines the backlog at 6 PM, builds from 11 PM to 7 AM (code, review passes, fixes, a PR into `develop`), and sends a summary at 7:30 AM. Questions and feedback can go through Telegram. It needs a GitHub token, a Todoist token and the agent's Claude login, then `start_devloop: true`. See [docs/devloop.md](docs/devloop.md).
 
 ## Checks after a run
 
