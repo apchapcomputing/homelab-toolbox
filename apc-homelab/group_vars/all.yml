@@ -5,6 +5,9 @@
 admin_user: apc
 pipeline_user: pipeline   # runs rootless Podman: n8n, Postgres, Whisper
 agent_user: agent         # runs Claude Code and writes notes into the make vault
+# true: the admin becomes agent or pipeline (`agent`, `pipeline` in the shell) without a sudo
+# password. Anything running as the admin could then reach the vaults, the Claude login and n8n.
+admin_switch_nopasswd: false
 host_short: rhel10-dell
 ts_fqdn: rhel10-dell.your-tailnet.ts.net
 timezone: America/New_York
@@ -47,12 +50,14 @@ claude_rc_dir: /home/agent/homelab-toolbox
 claude_rc_name: "{{ host_short }}"
 
 # devloop: every 30 minutes, refine and implement tasks from a Todoist project (docs/devloop.md).
-devloop_user: builder     # its own user: no vault access, no sudo
+devloop_user: "{{ agent_user }}"   # shares the agent's login; the service hides the vaults, ~/.ssh and ~/.config/gh from it
 devloop_claude_bin: "/home/{{ devloop_user }}/.local/bin/claude"
 start_devloop: false      # after both token files exist and `claude` is logged in as the devloop user
-devloop_todoist_project_id: "6j7pj4VXmg4GCq4R"   # Questward, from the project's Todoist URL
-devloop_repo: Minimap-Studio/Questward
-devloop_trusted_uids: []  # only for a project shared with other people
+# Only the FIRST apps.toml: Ansible writes /etc/devloop/apps.toml once and never overwrites it.
+# To add or change an app later, edit that file on the box (docs/devloop.md), not this list.
+devloop_apps:
+  - { name: Questward, todoist_project_id: "6j7pj4VXmg4GCq4R", repo: Minimap-Studio/Questward }   # id is in the project's Todoist URL
+devloop_trusted_uids: []  # only for a project shared with other people (applies to every app)
 devloop_sections:         # the Todoist section names, exactly as on the board
   backlog: MVP Backlog
   ready: Ready

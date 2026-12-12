@@ -1,11 +1,13 @@
 ---
 # devloop: every 30 minutes, check a Todoist project and run Claude Code on tasks that
-# need refining or are ready to implement. Runs as its own user, with no access to the vaults.
+# need refining or are ready to implement. Runs as devloop_user (the agent by default); the
+# service unit hides the vaults, ~/.ssh and ~/.config/gh from it.
 # Manual steps (token, Claude login, project setup) are in docs/devloop.md.
 
-- name: Build tools for app repos (git, Node, npm)
+# bubblewrap and socat are what Claude Code's sandbox runs on; without them every run fails.
+- name: Build tools for app repos (git, Node, npm) and the sandbox
   ansible.builtin.dnf:
-    name: [git, nodejs, npm, python3]
+    name: [git, nodejs, npm, python3, bubblewrap, socat]
     state: present
 
 - name: Claude Code cache directory for the devloop user
@@ -55,6 +57,16 @@
     owner: root
     group: root
     mode: "0644"
+
+# Written once. After that the file is yours: add or change apps there without re-running Ansible.
+- name: Starting list of apps
+  ansible.builtin.template:
+    src: apps.toml.j2
+    dest: /etc/devloop/apps.toml
+    owner: root
+    group: root
+    mode: "0644"
+    force: false
 
 - name: Service and 30-minute timer
   ansible.builtin.template:

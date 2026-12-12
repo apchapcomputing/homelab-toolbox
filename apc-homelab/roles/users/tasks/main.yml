@@ -9,7 +9,44 @@
   loop:
     - { name: "{{ pipeline_user }}", comment: "n8n, Postgres, Whisper (rootless Podman)" }
     - { name: "{{ agent_user }}", comment: "Claude Code" }
-    - { name: "{{ devloop_user }}", comment: "devloop: Claude Code on app repos" }
+
+# Only when devloop_user is a separate account; by default it is the agent.
+- name: Separate devloop user
+  ansible.builtin.user:
+    name: "{{ devloop_user }}"
+    comment: "devloop: Claude Code on app repos"
+    shell: /bin/bash
+    create_home: true
+    password_lock: true
+  when: devloop_user not in [agent_user, pipeline_user]
+
+# The service users have no password and no interactive SSH, so the admin reaches them
+# with sudo. These shell functions make that one word in the same terminal.
+- name: Admin shortcuts to switch to the agent and pipeline users
+  ansible.builtin.template:
+    src: admin-shells.sh.j2
+    dest: /etc/profile.d/homelab-shells.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Let the admin switch to the agent and pipeline users without a password
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible (apc-homelab). Not root: only these two users.
+      {{ admin_user }} ALL=({{ agent_user }},{{ pipeline_user }}) NOPASSWD: ALL
+    dest: /etc/sudoers.d/10-admin-service-users
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+  when: admin_switch_nopasswd | bool
+
+- name: Otherwise ask for the admin's password as usual
+  ansible.builtin.file:
+    path: /etc/sudoers.d/10-admin-service-users
+    state: absent
+  when: not (admin_switch_nopasswd | bool)
 
 - name: Check rootless Podman has subordinate IDs for the pipeline user
   ansible.builtin.command: grep -q "^{{ pipeline_user }}:" {{ item }}

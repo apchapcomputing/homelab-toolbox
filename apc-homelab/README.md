@@ -24,8 +24,9 @@ your PC (Ansible)  --ssh-->  rhel10-dell
 |---|---|---|
 | `apc` (admin) | SSH in, sudo, runs Obsidian Sync, holds the GitHub deploy key, pushes weekly | |
 | `pipeline` | runs n8n, Postgres, Whisper; holds their secrets | sudo, SSH login, touch the vault |
-| `builder` | devloop: clones app repos, runs Claude Code and their tests, opens PRs with a GitHub token it never shows Claude | sudo, read the vaults, merge to `main` (repo rules) |
-| `agent` | Claude Code, writes into the `make` and `live` vaults through the `obsidian` group (pipeline runs only reach `make/Input/Clippings`), daily snapshot | sudo, see n8n secrets, see the GitHub key, use a shell or web |
+| `agent` | Claude Code, writes into the `make` and `live` vaults through the `obsidian` group (pipeline runs only reach `make/Input/Clippings`), daily snapshot. Also runs devloop (clones app repos, runs Claude Code and their tests, opens PRs with a GitHub token it never shows Claude), with the vaults, `~/.ssh` and `~/.config/gh` hidden from that service | sudo, see n8n secrets, see the GitHub key, use a shell or web, merge to `main` (repo rules) |
+
+**Debugging as agent or pipeline.** Neither has a password or an interactive SSH login, so `su` and `ssh agent@` fail by design. From your `apc` login (Tailscale SSH or LAN), type `agent` or `pipeline` to get a shell as that user in the same terminal, and `exit` to come back. `pipeline systemctl --user status n8n` runs one command. These are sudo underneath (never a root shell) and set up the user's systemd session, so `podman` and `systemctl --user` work. They ask for your sudo password unless `admin_switch_nopasswd: true`. Run `--tags users`, then open a new shell to get them.
 
 n8n talks to the agent through one SSH key locked to `/usr/local/bin/brain-run`, which accepts a single request (`process`). n8n writes new notes into `/srv/inputs`. `brain-run` moves them into the vault and runs Claude Code in `--restricted` mode with file tools only.
 
@@ -117,7 +118,7 @@ A fourth container in the pod turns a URL into a raw clipping note (captions, or
 
 Claude Remote Control can run as a systemd service so it survives closed terminals, crashes and reboots, and keeps a debug log. Set `start_claude_rc: true` once `claude` is logged in as the agent. See [docs/claude-remote-control.md](docs/claude-remote-control.md).
 
-devloop checks a Todoist project every 30 minutes and runs Claude Code on tasks to refine or implement, opening PRs on GitHub. It needs a GitHub token, a Todoist token and a Claude login as `builder`, then `start_devloop: true`. See [docs/devloop.md](docs/devloop.md).
+devloop checks a Todoist project every 30 minutes and runs Claude Code on tasks to refine or implement, opening PRs on GitHub. It needs a GitHub token, a Todoist token and the agent's Claude login, then `start_devloop: true`. See [docs/devloop.md](docs/devloop.md).
 
 ## Checks after a run
 

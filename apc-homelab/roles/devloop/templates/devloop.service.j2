@@ -13,6 +13,10 @@ StateDirectoryMode=0750
 # The token files stay root-only. systemd hands the service a private copy of each.
 LoadCredential=github-token:/etc/devloop/github-token
 LoadCredential=todoist-token:/etc/devloop/todoist-token
+# The service can run as the agent, which can reach the vaults (obsidian group) and holds the
+# SSH keys and the gh login. devloop needs none of them (git uses the token), and the npm scripts
+# of an app run here, so hide them. A leading "-" skips a path that does not exist.
+InaccessiblePaths=-{{ vault_root }} -/home/{{ devloop_user }}/.ssh -/home/{{ devloop_user }}/.config/gh
 Environment=PATH=/home/{{ devloop_user }}/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/local/bin/devloop --config /etc/devloop/config.toml
 # One implement run can take up to implement_timeout_min, plus a few refines.

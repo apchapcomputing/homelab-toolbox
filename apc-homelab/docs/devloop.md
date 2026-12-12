@@ -35,6 +35,8 @@ There are no labels. **"Needs your attention" means the task is in MVP Backlog a
 
    If a review or fix session fails, the PR still opens and says what didn't finish. The code is written, and you review it anyway.
 
+**Usage limits.** When a Claude run is refused for a usage or rate limit, nothing is marked failed. The task goes back to where it was, devloop stops for that run, and the next one tries again. Work already committed is kept: a coding run carries on from it, and a review picks up at the review. Editing the task's description starts it over.
+
 Each Claude run is a new session, so the task has to carry everything. If a coding run fails, devloop puts the task back and stops for that half hour, which keeps usage limits from draining. After 2 failures it comments with the error and the run folder, and leaves the task in MVP Backlog.
 
 **Dependencies.** Refine writes `todoist:<id>` lines under `## Dependencies`, using ids it is shown for the other tasks on the board. A task is skipped while a dependency is still on the board and is neither in Live Production nor merged into `develop`.
@@ -49,18 +51,20 @@ Subtasks are ignored. Put what a task needs in its own description.
 
 ## Boundaries
 
-- Runs as its own `builder` user. It has no sudo and no access to the vaults.
+- Runs as `devloop_user`, which is the `agent` by default (set it to another name for a separate account, and the users role creates it). The agent has no sudo, but it can reach the vaults and holds SSH keys and a `gh` login, so the service unit hides `vault_root`, `~/.ssh` and `~/.config/gh` from it (`InaccessiblePaths`). devloop also ignores `~/.gitconfig`, and starts Claude without the user settings source, so the agent's own allow rules do not widen what a devloop run may do.
 - Claude never gets the GitHub or Todoist tokens. They are root-only files that systemd passes to the service. devloop uses them for git, GitHub and Todoist calls, and starts Claude with a clean environment. Claude writes `result.json`, and devloop does all the writes.
+- **git** gets the GitHub token only for clone, fetch and push, and never the path to the token files. Hooks are off, the clone's git config is rewritten before every command, and push runs from the clone, not from the folder Claude edited.
+- **Sandbox.** Shell commands, including the app's npm scripts, run in Claude Code's sandbox (`bubblewrap`). They can't read the home folder (so not your Claude login), `/etc/devloop`, the service's credentials or the vaults. They write only to the worktree and a per-task package cache. The network is limited to `sandbox_domains` during implement and fix, and closed otherwise. If the sandbox can't start, the run fails; it never runs without it. Claude's file tools are denied the same places by permission rules.
 - Refine runs have no shell: read, search, and write `result.json` only. Review runs can additionally run `git diff`, `log`, `show` and `status`. Implement and fix runs can edit the worktree and run a fixed list of build and test commands (`allowed_bash` in `devloop.py`). devloop refuses any change to `.github/`, `CLAUDE.md`, `CODEOWNERS` or `.env*`.
 - devloop refuses to run if the Todoist project is shared, unless `devloop_trusted_uids` lists who it may take instructions from. Anyone who can comment on a task can steer Claude, so keep the project private to you.
-- **Not a boundary:** an implement run executes the app's npm scripts as `builder`. A Claude run could read anything `builder` can read, and in principle that includes the running service's copy of the tokens. A Todoist API token has your whole account's access, since Todoist can't scope tokens. If that worries you, make a separate Todoist account, share only the Questward project with it, use its token, and set `devloop_trusted_uids` to your user id. Scope the GitHub token to the one repo, and rely on the rules on `develop` and `main` as the real gate.
+- **What is left.** The sandbox limits shell commands. The Claude process itself runs outside it, and an allowed host such as the npm registry could in principle be used to send data out. A Todoist API token has your whole account's access, since Todoist can't scope tokens. If that worries you, make a separate Todoist account, share only the Questward project with it, use its token, and set `devloop_trusted_uids` to your user id. Scope the GitHub token to the one repo, and rely on the rules on `develop` and `main` as the real gate.
 - **Protect both branches** in GitHub (require a PR, require the "Tests passed" check, no force pushes). devloop only pushes to `claude/task-*` branches, and it creates `develop` once if it is missing.
 
 ## Setup
 
 ### 1. GitHub token
 
-Create a **fine-grained** token for the account that will open PRs (your own, or a bot account). Resource owner: `Minimap-Studio`. Repository access: **only** `Questward`. Permissions: Contents **read and write**, Pull requests **read and write**, Metadata read. If the organization requires approval for fine-grained tokens, an owner approves it once.
+Create a **fine-grained** token for the account that will open PRs (your own, or a bot account). Resource owner: `Minimap-Studio`. Repository access: **only** the app repos in `apps.toml` (just `Questward` to start). Permissions: Contents **read and write**, Pull requests **read and write**, Metadata read. If the organization requires approval for fine-grained tokens, an owner approves it once.
 
 A separate bot account is optional. It matters if a branch rule on `develop` requires someone else to approve PRs, since GitHub doesn't let you approve your own.
 
@@ -80,27 +84,56 @@ read -rsp 'Todoist token: ' T && printf '%s' "$T" | sudo install -m 600 -o root 
 
 ### 4. Vars and run
 
-`group_vars/all.yml` already points at the Questward project and repo. Check `devloop_git_name` and `devloop_git_email`, then:
+`devloop_apps` in `group_vars/all.yml` already lists the Questward project and repo; it only seeds `/etc/devloop/apps.toml` the first time (see "Changing or adding apps"). Check `devloop_git_name` and `devloop_git_email`, then:
 ```bash
 ansible-playbook site.yml --tags users,devloop --ask-become-pass
 ```
 
 ### 5. Log Claude in as the devloop user
 
+With the default (`agent`), `claude` is already logged in and there is nothing to do. devloop shares that login and its usage limits with your own sessions. For a separate `devloop_user`:
 ```bash
-sudo -iu builder ~/.local/bin/claude
+sudo -iu <devloop_user> ~/.local/bin/claude
 ```
 Follow the login prompt, then type `/exit`.
 
 ### 6. Dry run, then turn it on
 
 ```bash
-sudo systemd-run --wait --pipe -p User=builder -p StateDirectory=devloop \
+sudo systemd-run --wait --pipe -p User=agent -p StateDirectory=devloop \
+  -p InaccessiblePaths="-/srv/vaults -/home/agent/.ssh -/home/agent/.config/gh" \
   -p LoadCredential=github-token:/etc/devloop/github-token \
   -p LoadCredential=todoist-token:/etc/devloop/todoist-token \
   /usr/local/bin/devloop --dry-run
 ```
 It prints the task count per section and what it would do. Delete or move any placeholder tasks out of MVP Backlog first, because devloop will try to refine every task there. Then set `start_devloop: true` and re-run `--tags devloop`.
+
+## Changing or adding apps
+
+The Todoist project and GitHub repo live in `/etc/devloop/apps.toml`, not in Ansible. Ansible writes it once from `devloop_apps` and never overwrites it, so you can change it any time without a playbook run:
+
+```bash
+sudoedit /etc/devloop/apps.toml
+```
+```toml
+[[apps]]
+name = "Questward"
+todoist_project_id = "6j7pj4VXmg4GCq4R"   # from the project's Todoist URL
+repo = "Minimap-Studio/Questward"
+
+[[apps]]
+name = "Next app"
+todoist_project_id = "..."
+repo = "Minimap-Studio/Next-app"
+base_branch = "develop"                    # optional: base_branch, trusted_uids, extra_context, max_review_rounds, [apps.sections]
+```
+
+- Entries run in order on each 30-minute run, one after another. A bad entry (typo, shared project, unknown repo) is logged, the others still run, and the unit ends as failed so `systemctl status devloop` shows it.
+- If Claude fails (for example a usage limit), devloop stops there and leaves the remaining apps for the next run.
+- The GitHub token has to cover every repo in the file. For a fine-grained token, edit its repository list on GitHub; no change on the server. The Todoist token already covers all your projects.
+- Each app needs the same sections (`MVP Backlog`, `Ready`, `In Progress`, `Review`, `Live Production`), or its own names under `[apps.sections]`. Each repo needs its own `CLAUDE.md`, tests and branch rules.
+- Without `apps.toml`, devloop falls back to `todoist_project_id` and `repo` in `config.toml`.
+- Check an edit without changing anything: `sudo systemctl start devloop` does a real run, so use the dry run in step 6 instead.
 
 ## Day to day
 
@@ -119,4 +152,6 @@ The test ran devloop against a fake Todoist, a fake GitHub, a local git remote a
 - The GitHub compare call (`/compare/main...<sha>`, status `behind` or `identical`) is what marks a task as released.
 - The `claude` flags: `--tools`, `--allowedTools`, `--disallowedTools`, `--permission-mode dontAsk`, `--strict-mcp-config`. They match the flags `brain-run` uses. The review run is the first to give Claude `Bash` with only read-only `git` patterns, so check that `git diff` works there.
 - That a fine-grained token can open PRs and push branches on Questward.
+- **The sandbox with a real run.** It has not run yet: `bubblewrap` wasn't installed when this was written. On the first implement, check the run folder (`claude.json`, `claude.err`) for blocked commands. A host that npm or a test needs goes in `sandbox_domains` for that app in `apps.toml` (the list replaces the default one in `devloop.py`). Check too that no stray empty dotfiles end up in the PR.
+- **The usage-limit message.** The docs don't say what headless output looks like at a subscription limit. devloop matches HTTP 429/529 and the documented "You've hit your … limit" text. If a limit still shows up as a failure, copy `claude.json` from the run folder into an issue.
 - That `npm ci` and the test commands in `allowed_bash` are enough for your apps. Add patterns to `DEFAULTS["allowed_bash"]` in `devloop.py` if Claude reports a blocked command.

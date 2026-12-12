@@ -1,8 +1,7 @@
 # Managed by Ansible (apc-homelab). Edit devloop_* in group_vars/all.yml instead.
 
-# The Todoist project devloop watches, and the one GitHub repo its work goes into.
-todoist_project_id = "{{ devloop_todoist_project_id }}"
-repo = "{{ devloop_repo }}"
+# The Todoist projects devloop watches and the repos their work goes into are in
+# /etc/devloop/apps.toml, which you edit by hand.
 
 # Only needed if the Todoist project is shared with other people: the user ids devloop may
 # take instructions from. An unshared project needs none; devloop refuses a shared one without.
@@ -25,6 +24,9 @@ base_branch = "{{ devloop_base_branch }}"
 # Fresh Claude sessions review each change and fix what they find, before the PR is opened.
 # 0 turns the self-review off.
 max_review_rounds = {{ devloop_max_review_rounds }}
+
+# Hidden from Claude runs, on top of the home folder and the token folders.
+hidden_paths = {{ [vault_root] | to_json }}
 
 git_name = {{ devloop_git_name | to_json }}
 git_email = {{ devloop_git_email | to_json }}
