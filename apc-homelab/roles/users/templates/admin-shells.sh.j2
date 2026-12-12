@@ -1,0 +1,23 @@
+# Managed by Ansible (apc-homelab).
+# For the admin user only: `{{ agent_user }}` and `{{ pipeline_user }}` switch to that service user in the
+# same terminal, through sudo (never a root shell). With no arguments you get a login shell;
+# `exit` brings you back. With arguments, that command runs as the user, e.g.
+#   {{ pipeline_user }} systemctl --user status n8n
+# XDG_RUNTIME_DIR and the D-Bus address are set when the user's systemd manager is running,
+# so podman and systemctl --user work, which a plain `sudo -iu` does not give you.
+if [ -n "${BASH_VERSION:-}" ] && [ "$(id -un)" = "{{ admin_user }}" ]; then
+  _homelab_as() {
+    local user=$1 uid
+    shift
+    uid=$(id -u "$user") || return
+    [ $# -eq 0 ] && set -- bash -l
+    if [ -d "/run/user/$uid" ]; then
+      sudo -iu "$user" env XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+    else
+      sudo -iu "$user" "$@"
+    fi
+  }
+  {{ agent_user }}() { _homelab_as {{ agent_user }} "$@"; }
+  {{ pipeline_user }}() { _homelab_as {{ pipeline_user }} "$@"; }
+fi

@@ -27,3 +27,10 @@
       tags: [agent]
     - role: backup
       tags: [backup]
+
+- name: devloop (Claude Code builds Todoist tasks overnight)
+  hosts: homelab
+  become: true
+  roles:
+    - role: devloop
+      tags: [devloop]

@@ -1,0 +1,63 @@
+# Managed by Ansible (apc-homelab). Edit devloop_* in group_vars/all.yml instead.
+
+# The Todoist projects devloop watches and the repos their work goes into are in
+# /etc/devloop/apps.toml, which you edit by hand.
+
+# Only needed if the Todoist project is shared with other people: the user ids devloop may
+# take instructions from. An unshared project needs none; devloop refuses a shared one without.
+trusted_uids = {{ devloop_trusted_uids | to_json }}
+
+workdir = "/var/lib/devloop"
+claude_bin = "{{ devloop_claude_bin }}"
+
+# Per run, or per build cycle (every build_poll_min). Subscription limits are shared with your own Claude use.
+max_refine_per_run = {{ devloop_max_refine }}
+max_implement_per_run = {{ devloop_max_implement }}
+max_failures = 2
+refine_timeout_min = 20
+implement_timeout_min = {{ devloop_implement_timeout_min }}
+
+# PRs go into this branch (created from the default branch if it doesn't exist). You merge them,
+# run the result, and merge this branch into the default branch to release.
+base_branch = "{{ devloop_base_branch }}"
+
+# Read-only reviewers check each change before the PR opens, and a fresh session fixes what they
+# find, up to max_review_rounds times. devops runs only when deploy or dependency files change,
+# ux only when UI files change. 0 rounds, or an empty list, turns the review off.
+max_review_rounds = {{ devloop_max_review_rounds }}
+review_passes = {{ devloop_review_passes | to_json }}
+
+# Schedule: the timers start refine, build and summary. build stops at build_until.
+timezone = {{ devloop_timezone | to_json }}
+build_until = {{ devloop_build_until | to_json }}
+build_poll_min = {{ devloop_build_poll_min }}
+
+# Telegram (docs/devloop.md). The bot token is the systemd credential 'telegram-token'.
+telegram_chat_id = {{ devloop_telegram_chat_id | int }}
+telegram_user_id = {{ devloop_telegram_user_id | int }}
+
+# Local model through Ollama. Empty ollama_url = Claude for everything.
+# local_modes: which runs use it. local_implement_sizes: tasks it codes on the first try;
+# a failed local try goes to Claude.
+ollama_url = {{ devloop_ollama_url | to_json }}
+ollama_model = {{ devloop_ollama_model | to_json }}
+local_modes = {{ devloop_local_modes | to_json }}
+local_implement_sizes = {{ devloop_local_implement_sizes | to_json }}
+
+# Hidden from Claude runs, on top of the home folder and the token folders.
+hidden_paths = {{ [vault_root] | to_json }}
+
+git_name = {{ devloop_git_name | to_json }}
+git_email = {{ devloop_git_email | to_json }}
+
+# Added to every prompt.
+extra_context = {{ devloop_extra_context | to_json }}
+
+# Todoist section names. A task in "backlog" is refined, "ready" is implemented, "review"
+# has a PR open or merged into the base branch, "live" is released to the default branch. Rename them here if the board changes.
+[sections]
+backlog = "{{ devloop_sections.backlog }}"
+ready = "{{ devloop_sections.ready }}"
+working = "{{ devloop_sections.working }}"
+review = "{{ devloop_sections.review }}"
+live = "{{ devloop_sections.live }}"

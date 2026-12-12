@@ -1,0 +1,153 @@
+---
+# devloop: refine the Todoist backlog in the evening, build overnight, send a summary in the
+# morning, and read Telegram answers and feedback in between. Runs as devloop_user (the agent by
+# default); the service unit hides the vaults, ~/.ssh and ~/.config/gh from it.
+# Manual steps (tokens, Telegram, Claude login) are in docs/devloop.md.
+
+# bubblewrap and socat are what Claude Code's sandbox runs on; without them every run fails.
+- name: Build tools for app repos (git, Node, npm) and the sandbox
+  ansible.builtin.dnf:
+    name: [git, nodejs, npm, python3, bubblewrap, socat]
+    state: present
+
+- name: Claude Code cache directory for the devloop user
+  ansible.builtin.file:
+    path: "/home/{{ devloop_user }}/.cache"
+    state: directory
+    owner: "{{ devloop_user }}"
+    group: "{{ devloop_user }}"
+    mode: "0700"
+
+- name: Download the Claude Code installer
+  ansible.builtin.get_url:
+    url: https://claude.ai/install.sh
+    dest: "/home/{{ devloop_user }}/.cache/claude-install.sh"
+    owner: "{{ devloop_user }}"
+    group: "{{ devloop_user }}"
+    mode: "0700"
+
+- name: Install Claude Code for the devloop user
+  ansible.builtin.command: "bash /home/{{ devloop_user }}/.cache/claude-install.sh"
+  become_user: "{{ devloop_user }}"
+  args:
+    creates: "{{ devloop_claude_bin }}"
+
+- name: The devloop script
+  ansible.builtin.copy:
+    src: devloop.py
+    dest: /usr/local/bin/devloop
+    owner: root
+    group: root
+    mode: "0755"
+
+# Root-owned, so a Claude run (which can edit files the devloop user owns) cannot change
+# its own limits, the trusted accounts or the project it works on.
+- name: Config directory
+  ansible.builtin.file:
+    path: /etc/devloop
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: devloop config
+  ansible.builtin.template:
+    src: devloop.toml.j2
+    dest: /etc/devloop/config.toml
+    owner: root
+    group: root
+    mode: "0644"
+
+# Written once. After that the file is yours: add or change apps there without re-running Ansible.
+- name: Starting list of apps
+  ansible.builtin.template:
+    src: apps.toml.j2
+    dest: /etc/devloop/apps.toml
+    owner: root
+    group: root
+    mode: "0644"
+    force: false
+
+# You create the token files by hand (docs/devloop.md). systemd passes them to the service as
+# credentials; they are never in the repo or the Ansible vars.
+- name: Are the token files in place?
+  ansible.builtin.stat:
+    path: "/etc/devloop/{{ item }}"
+  loop: [github-token, todoist-token]
+  register: devloop_tokens
+
+- name: Warn when a token is missing
+  ansible.builtin.debug:
+    msg: "devloop: /etc/devloop/{{ item.item }} is missing, so the timers stay off. See docs/devloop.md."
+  loop: "{{ devloop_tokens.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
+
+# Optional. Without it devloop runs the same, minus the messages.
+- name: Is the Telegram bot token in place?
+  ansible.builtin.stat:
+    path: /etc/devloop/telegram-token
+  register: devloop_telegram_token
+
+# The first version ran every 30 minutes from devloop.timer. The schedule below replaces it.
+- name: Stop the old 30-minute timer
+  ansible.builtin.systemd:
+    name: devloop.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+
+- name: Remove the old 30-minute units
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop: [devloop.timer, devloop.service]
+  register: devloop_old_units
+
+- name: Service (one template unit, one instance per mode)
+  ansible.builtin.template:
+    src: devloop@.service.j2
+    dest: /etc/systemd/system/devloop@.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: devloop_service
+
+- name: Timers
+  ansible.builtin.template:
+    src: devloop-mode.timer.j2
+    dest: "/etc/systemd/system/devloop-{{ item.mode }}.timer"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ devloop_schedule }}"
+  loop_control:
+    label: "{{ item.mode }}"
+  register: devloop_timers
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: devloop_service is changed or devloop_timers is changed or devloop_old_units is changed
+
+- name: Start the timers
+  ansible.builtin.systemd:
+    name: "devloop-{{ item.mode }}.timer"
+    enabled: true
+    state: started
+  loop: "{{ devloop_schedule }}"
+  loop_control:
+    label: "{{ item.mode }}"
+  when: start_devloop | bool and devloop_tokens.results | map(attribute='stat.exists') | min
+
+- name: Stop the timers when devloop is switched off
+  ansible.builtin.systemd:
+    name: "devloop-{{ item.mode }}.timer"
+    enabled: false
+    state: stopped
+  loop: "{{ devloop_schedule }}"
+  loop_control:
+    label: "{{ item.mode }}"
+  when: not (start_devloop | bool)
+  failed_when: false

@@ -1,0 +1,12 @@
+# Managed by Ansible (apc-homelab).
+[Unit]
+Description=devloop {{ item.mode }}: {{ item.when }}
+
+[Timer]
+OnCalendar={{ item.calendar }}
+Unit=devloop@{{ item.mode }}.service
+# Not Persistent: a missed run is skipped, so a night build never starts in the morning.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

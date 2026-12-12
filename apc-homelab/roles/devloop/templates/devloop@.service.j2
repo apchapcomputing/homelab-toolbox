@@ -1,0 +1,30 @@
+# Managed by Ansible (apc-homelab).
+# One unit, five modes: devloop@refine, devloop@build, devloop@summary, devloop@inbox, devloop@all.
+# The timers in this role start the first four; `sudo systemctl start devloop@all` runs one pass by hand.
+[Unit]
+Description=devloop %i: Todoist tasks with Claude Code
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User={{ devloop_user }}
+# /var/lib/devloop: repo clones, worktrees, run logs, state.json. Owned by the devloop user.
+StateDirectory=devloop
+StateDirectoryMode=0750
+# The token files stay root-only. systemd hands the service a private copy of each.
+LoadCredential=github-token:/etc/devloop/github-token
+LoadCredential=todoist-token:/etc/devloop/todoist-token
+{% if devloop_telegram_token.stat.exists | default(false) %}
+LoadCredential=telegram-token:/etc/devloop/telegram-token
+{% endif %}
+# The service can run as the agent, which can reach the vaults (obsidian group) and holds the
+# SSH keys and the gh login. devloop needs none of them (git uses the token), and the npm scripts
+# of an app run here, so hide them. A leading "-" skips a path that does not exist.
+InaccessiblePaths=-{{ vault_root }} -/home/{{ devloop_user }}/.ssh -/home/{{ devloop_user }}/.config/gh
+Environment=PATH=/home/{{ devloop_user }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/devloop --config /etc/devloop/config.toml --mode %i
+# build loops until {{ devloop_build_until }}; the others finish sooner. A mode that starts while
+# another runs exits at once (lock file), so overlaps are harmless.
+TimeoutStartSec={{ devloop_timeout_sec }}
+Nice=10
