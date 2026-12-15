@@ -491,16 +491,42 @@ class Git:
             ("credential.helper", ""),
             (f"http.{cfg.git_base_url}/.extraheader", f"AUTHORIZATION: basic {cred}")])}
         self.clones: dict[Path, str] = {}                    # clone -> origin URL
+        self.formats: dict[Path, dict[str, str]] = {}        # clone -> its [extensions], e.g. sha256
         self.worktrees: dict[Path, tuple[Path, str]] = {}    # worktree -> (clone, text of its .git file)
+
+    # The repository formats a clone can have. Kept through pin_config: without them git reads a
+    # SHA-256 clone as SHA-1 and fails ("unexpected line in .git/packed-refs").
+    FORMATS = {"objectformat": ("sha1", "sha256"), "refstorage": ("files", "reftable")}
+
+    def read_formats(self, clone: Path) -> dict[str, str]:
+        """The clone's [extensions] for the formats above, read once before devloop first pins it.
+        Only known values are kept, so a changed config can't smuggle anything else in."""
+        found = {}
+        for key, allowed in self.FORMATS.items():
+            res = subprocess.run(["git", "config", "--file", str(clone / ".git" / "config"), "--get",
+                                  f"extensions.{key}"], env=self.env, text=True, capture_output=True)
+            value = res.stdout.strip().lower()
+            if value in allowed and value != allowed[0]:
+                found[key] = value
+        return found
+
+    def track(self, clone: Path, url: str) -> None:
+        if clone not in self.clones:
+            self.formats[clone] = self.read_formats(clone)
+        self.clones[clone] = url
 
     def pin_config(self, clone: Path) -> None:
         """Rewrite the clone's config, so nothing added to it can make git run a program."""
+        formats = self.formats.get(clone, {})
         tmp = clone / ".git" / "config.devloop"
         tmp.unlink(missing_ok=True)
-        tmp.write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
-                       "\tlogallrefupdates = true\n"
-                       f'[remote "origin"]\n\turl = {self.clones[clone]}\n'
-                       "\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
+        text = (f"[core]\n\trepositoryformatversion = {1 if formats else 0}\n\tfilemode = true\n"
+                "\tbare = false\n\tlogallrefupdates = true\n"
+                f'[remote "origin"]\n\turl = {self.clones[clone]}\n'
+                "\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
+        if formats:
+            text += "[extensions]\n" + "".join(f"\t{k} = {v}\n" for k, v in sorted(formats.items()))
+        tmp.write_text(text)
         tmp.replace(clone / ".git" / "config")
 
     def run(self, *args: str, cwd: Path | None = None, auth: bool = False) -> str:
@@ -534,9 +560,9 @@ class Git:
             path.parent.mkdir(parents=True, exist_ok=True)
             # A full clone: a partial one would need the token again at every checkout and diff.
             self.run("clone", "--no-checkout", url, str(path), auth=True)
-            self.clones[path] = url
+            self.track(path, url)
         else:
-            self.clones[path] = url
+            self.track(path, url)
             self.run("fetch", "--prune", "origin", cwd=path, auth=True)
         self.run("worktree", "prune", cwd=path)
         return path

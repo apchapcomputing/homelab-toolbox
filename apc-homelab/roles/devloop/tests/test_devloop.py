@@ -487,5 +487,33 @@ class RunnerTests(Base):
         self.assertTrue(self.runner().cycle(triage=True, refine=True, implement=True))
 
 
+class GitFormats(unittest.TestCase):
+    """pin_config must keep a SHA-256 clone readable (the first real run broke on this)."""
+
+    def test_sha256_clone_survives_pin_config(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "remote.git"
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "GIT_CONFIG_GLOBAL": "/dev/null",
+                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
+            sh = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd, env=env, check=True,
+                                                     capture_output=True, text=True).stdout
+            sh("init", "-q", "-b", "main", "--object-format=sha256", str(remote))
+            sh("commit", "-q", "--allow-empty", "-m", "x", cwd=remote)
+            cfg = dl.Config({**dl.DEFAULTS, "workdir": tmp, "git_base_url": "file://" + tmp})
+            git = dl.Git(cfg, "token")
+            git.sync("remote")                 # clones file://<tmp>/remote.git
+            path = git.clone_path("remote")
+            self.assertEqual(git.formats[path], {"objectformat": "sha256"})
+            git.sync("remote")                 # fetch --prune after a pin: failed before the fix
+            self.assertEqual(git.run("rev-parse", "--show-object-format", cwd=path).strip(), "sha256")
+            self.assertEqual(len(git.run("rev-parse", "origin/main", cwd=path).strip()), 64)
+            # A fresh devloop process (no memory of the clone) reads the pinned config correctly too.
+            again = dl.Git(cfg, "token")
+            again.sync("remote")
+            self.assertEqual(again.formats[path], {"objectformat": "sha256"})
+
+
 if __name__ == "__main__":
     unittest.main()
