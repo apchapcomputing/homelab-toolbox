@@ -54,6 +54,7 @@ import dataclasses
 import datetime as dt
 import fcntl
 import hashlib
+import html
 import json
 import os
 import re
@@ -344,14 +345,27 @@ class Telegram:
             raise RuntimeError(f"telegram {method}: {out.get('description')}")
         return out["result"]
 
-    def send(self, text: str) -> int:
-        """Plain text (no parse mode, so task text can't break formatting). Returns the last message_id."""
-        chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [""]
-        msg_id = 0
+    def send(self, text: str, html: bool = False) -> list[int]:
+        """Plain text by default. html=True for text built with tg_html(), where every piece of
+        task text is escaped; it is split only at blank lines, so no tag is cut in half.
+        Returns the message_id of every message sent."""
+        if html:
+            chunks, cur = [], ""
+            for block in text.split("\n\n"):
+                if cur and len(cur) + len(block) + 2 > 4000:
+                    chunks.append(cur)
+                    cur = ""
+                cur = f"{cur}\n\n{block}" if cur else block[:4000]
+            chunks.append(cur)
+        else:
+            chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [""]
+        ids = []
         for chunk in chunks:
-            msg_id = self._call("sendMessage", {"chat_id": self.chat_id, "text": chunk,
-                                                "disable_web_page_preview": True})["message_id"]
-        return msg_id
+            body = {"chat_id": self.chat_id, "text": chunk, "disable_web_page_preview": True}
+            if html:
+                body["parse_mode"] = "HTML"
+            ids.append(self._call("sendMessage", body)["message_id"])
+        return ids
 
     def updates(self, offset: int) -> list[dict]:
         return self._call("getUpdates", {"offset": offset, "timeout": 0, "allowed_updates": ["message"]})
@@ -686,7 +700,7 @@ fine". Ask everything at once. Still write as much of the spec as you can.
 When you are done, write the file {result} containing only this JSON:
 {{"outcome": "ready" or "needs_human",
   "spec": "<the markdown spec>",
-  "questions": [{{"question": "...", "default": "..."}}],
+  "questions": [{{"topic": "...", "question": "...", "default": "...", "why": "..."}}],
   "summary": "<one line>"}}
 Write only that file. Do not change anything else.
 """
@@ -722,7 +736,7 @@ When you are done, write the file {result} containing only this JSON:
   "commit_message": "<conventional commit subject, under 72 characters>",
   "pr_title": "<same style>",
   "pr_body": "<what changed, why, how to check it on the preview, risks, and each command you ran with its result>",
-  "questions": [{{"question": "...", "default": "..."}}]}}
+  "questions": [{{"topic": "...", "question": "...", "default": "...", "why": "..."}}]}}
 """
 
 TRIAGE_PROMPT = """\
@@ -848,8 +862,27 @@ When you are done, write the file {result} containing only this JSON:
 {{"outcome": "done" or "needs_human",
   "commit_message": "<conventional commit subject, under 72 characters>",
   "notes": "<what you changed for each finding, and any finding you did not fix, with the reason>",
-  "questions": [{{"question": "...", "default": "..."}}]}}
+  "questions": [{{"topic": "...", "question": "...", "default": "...", "why": "..."}}]}}
 """
+
+
+QUESTION_RULES = """
+How to write questions. The owner reads them on a phone, between other things:
+- "topic": 2 to 5 words, like "Split the task" or "Deleting journal entries".
+- "question": one short, plain sentence a non-engineer can answer. No file names, library names or \
+jargon unless the choice is about them.
+- "default": your suggested answer in one or two short sentences. Start with the choice itself \
+("Yes.", "Supabase.", "Erase it for good.").
+- "why": optional. One sentence of detail or trade-off, for anyone who wants it.
+- Merge related questions, and ask only what the PRD, the repo and the comments don't settle.
+- A reply of "ok" or "defaults" to devloop's earlier questions means: take every suggested default.
+"""
+
+# Every prompt that can ask you something gets the same rules for how to ask.
+REFINE_PROMPT += QUESTION_RULES
+IMPLEMENT_PROMPT += QUESTION_RULES
+TRIAGE_PROMPT += QUESTION_RULES
+FIX_PROMPT += QUESTION_RULES
 
 OPS_FILES = re.compile(r"(^|/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Dockerfile|"
                        r"docker-compose[^/]*|vercel\.json|next\.config\.[^/]+|requirements[^/]*\.txt|"
@@ -1077,14 +1110,43 @@ def format_comments(comments: list[dict], trusted_uids: list[str]) -> str:
     return "\n\n".join(parts) or "(none)"
 
 
+def _q(q: dict, key: str) -> str:
+    return " ".join(str(q.get(key) or "").split())
+
+
+def _count(n: int) -> str:
+    return f"{n} question" + ("" if n == 1 else "s")
+
+
 def questions_comment(mode: str, questions: list[dict]) -> str:
-    lines = [f"I need answers before I can {mode} this task.", ""]
+    """The Todoist comment (markdown). Same layout as the Telegram message, plus the why."""
+    out = [f"**I need your answers before I can {mode} this task** ({_count(len(questions))})"]
     for i, q in enumerate(questions, 1):
-        lines.append(f"{i}. {q.get('question', '').strip()}")
-        if q.get("default"):
-            lines.append(f"   Suggested default: {q['default'].strip()}")
-    lines += ["", "Reply with a comment (\"defaults are fine\" works). I pick this task up again on my next run."]
-    return "\n".join(lines)
+        block = [f"**{i}. {_q(q, 'topic')}**" if _q(q, "topic") else f"**{i}.**", _q(q, "question")]
+        if _q(q, "default"):
+            block.append(f"→ Suggested: {_q(q, 'default')}")
+        if _q(q, "why"):
+            block.append(f"_Why: {_q(q, 'why')}_")
+        out.append("\n".join(block))
+    out.append("Reply with a comment: **ok** takes every suggestion, or answer by number, "
+               "like \"2: no, keep it\". I pick this task up again on my next run.")
+    return "\n\n".join(out)
+
+
+def questions_telegram(label: str, title: str, mode: str, url: str, questions: list[dict]) -> str:
+    """The Telegram message (HTML). Short: topic, question and suggestion; the why stays in Todoist."""
+    e = lambda t: html.escape(t, quote=False)
+    out = [f"❓ <b>{e(title)}</b>\n{e(label)} · {_count(len(questions))} before I can {mode} it"]
+    for i, q in enumerate(questions, 1):
+        head = f"<b>{i}. {e(_q(q, 'topic'))}</b>\n" if _q(q, "topic") else f"<b>{i}.</b> "
+        block = head + e(_q(q, "question"))
+        if _q(q, "default"):
+            block += f"\n👉 <i>Suggested:</i> {e(_q(q, 'default'))}"
+        out.append(block)
+    out.append("<b>Reply to this message</b> with <b>ok</b> to take every suggestion, or answer by "
+               "number, like <code>2: no, keep it</code>.\n"
+               f'<a href="{html.escape(url, quote=True)}">Open in Todoist</a>')
+    return "\n\n".join(out)
 
 
 def changed_paths(git: Git, wt: Path) -> list[str]:
@@ -1280,30 +1342,25 @@ class Devloop:
 
     # ------------------------------------------------------------ Telegram out
 
-    def notify(self, text: str) -> int:
+    def notify(self, text: str, html: bool = False) -> list[int]:
         if not self.tg or self.dry:
-            return 0
+            return []
         try:
-            return self.tg.send(text)
+            return self.tg.send(text, html=html)
         except (OSError, RuntimeError, ValueError) as e:
             log(f"telegram: send failed: {type(e).__name__}")
-            return 0
+            return []
 
     def ask(self, s: Story, mode: str, questions: list[dict]) -> None:
         """Questions as a comment (and on Telegram). The task stays in, or goes back to, MVP Backlog."""
         self.td.comment(s.task_id, questions_comment(mode, questions))
         self.board.move(s, "backlog")
         self.state.note("asked", f"{self.label}: {s.title}")
-        lines = [f"[{self.label}] {s.title}", f"I need answers before I can {mode} this.", ""]
-        for i, q in enumerate(questions, 1):
-            lines.append(f"{i}. {q.get('question', '').strip()}")
-            if q.get("default"):
-                lines.append(f"   Default: {q['default'].strip()}")
-        lines += ["", "Reply to this message to answer (\"defaults are fine\" works).", s.url]
-        msg_id = self.notify("\n".join(lines))
-        if msg_id:
+        ids = self.notify(questions_telegram(self.label, s.title, mode, s.url, questions), html=True)
+        if ids:
             asked = self.state.get("asked", {})
-            asked[str(msg_id)] = s.task_id
+            for msg_id in ids:            # a reply to any part of a long message counts
+                asked[str(msg_id)] = s.task_id
             self.state.put("asked", dict(list(asked.items())[-200:]))
 
     def needs_you(self, s: Story, text: str) -> None:
@@ -1738,14 +1795,14 @@ class Runner:
                     self.failed += 1
         return self._loops
 
-    def notify(self, text: str) -> int:
+    def notify(self, text: str, html: bool = False) -> list[int]:
         if not self.tg or self.dry:
-            return 0
+            return []
         try:
-            return self.tg.send(text)
+            return self.tg.send(text, html=html)
         except (OSError, RuntimeError, ValueError) as e:
             log(f"telegram: send failed: {type(e).__name__}")
-            return 0
+            return []
 
     def poll_telegram(self) -> None:
         """Answers become your comment on the task; anything else is feedback for the next triage."""

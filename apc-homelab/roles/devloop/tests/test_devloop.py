@@ -259,9 +259,9 @@ class FakeTG:
     def __init__(self):
         self.sent, self.pending = [], []
 
-    def send(self, text):
+    def send(self, text, html=False):
         self.sent.append(text)
-        return 1000 + len(self.sent)
+        return [1000 + len(self.sent)]
 
     def updates(self, offset):
         return self.pending
@@ -521,3 +521,43 @@ class GitFormats(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuestionFormat(unittest.TestCase):
+    QS = [{"topic": "Split the task", "question": "Split this into three smaller tasks?",
+           "default": "Yes. This one covers quests & stages <first>.", "why": "It is more than a day."},
+          {"question": "No topic here?", "default": ""}]
+
+    def test_telegram_is_escaped_html_with_topics_and_suggestions(self):
+        msg = dl.questions_telegram("Questward", "B002 · Data <model>", "refine", "https://t/x?a=1&b=2", self.QS)
+        self.assertIn("<b>B002 · Data &lt;model&gt;</b>", msg)
+        self.assertIn("2 questions before I can refine it", msg)
+        self.assertIn("<b>1. Split the task</b>\nSplit this into three smaller tasks?", msg)
+        self.assertIn("👉 <i>Suggested:</i> Yes. This one covers quests &amp; stages &lt;first&gt;.", msg)
+        self.assertIn("<b>2.</b> No topic here?", msg)
+        self.assertNotIn("It is more than a day", msg)          # the why stays in Todoist
+        self.assertIn('href="https://t/x?a=1&amp;b=2"', msg)
+
+    def test_todoist_comment_has_the_why(self):
+        c = dl.questions_comment("refine", self.QS)
+        self.assertIn("**1. Split the task**", c)
+        self.assertIn("→ Suggested: Yes.", c)
+        self.assertIn("_Why: It is more than a day._", c)
+
+    def test_long_html_splits_between_questions(self):
+        tg = dl.Telegram.__new__(dl.Telegram)
+        tg.chat_id, sent = 5, []
+        tg._call = lambda method, body: sent.append(body) or {"message_id": len(sent)}
+        qs = [{"topic": f"T{i}", "question": "x" * 900, "default": "y"} for i in range(8)]
+        ids = tg.send(dl.questions_telegram("A", "t", "refine", "https://u", qs), html=True)
+        self.assertEqual(ids, list(range(1, len(sent) + 1)))
+        self.assertGreater(len(sent), 1)
+        for body in sent:
+            self.assertLessEqual(len(body["text"]), 4000)
+            self.assertEqual(body["text"].count("<b>"), body["text"].count("</b>"))
+            self.assertEqual(body["parse_mode"], "HTML")
+
+    def test_prompts_ask_for_plain_questions(self):
+        for p in (dl.REFINE_PROMPT, dl.IMPLEMENT_PROMPT, dl.TRIAGE_PROMPT, dl.FIX_PROMPT):
+            self.assertIn('"topic": 2 to 5 words', p)
+
