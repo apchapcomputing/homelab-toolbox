@@ -3,9 +3,10 @@
 
 systemd starts one mode at a time (devloop@<mode>.service):
 
-  refine   6 PM. Spec the MVP Backlog, so questions reach you before bed.
+  refine   6 PM. Spec new MVP Backlog tasks, so questions reach you before bed.
   build    11 PM to 7 AM. Loops every build_poll_min: Telegram answers, sync, feedback
-           triage, refine, implement. Doesn't start coding when it could run past the end.
+           triage, re-refine only the tasks you answered (no new questions overnight),
+           implement. Doesn't start coding when it could run past the end.
   summary  7:30 AM. What happened overnight, sent on Telegram.
   inbox    Every 15 minutes. Telegram answers and feedback only. No Claude.
   all      One pass of everything (handy by hand, and for a dry run).
@@ -1093,6 +1094,11 @@ def waiting_on_human(comments: list[dict]) -> bool:
     return bool(comments) and is_bot(comments[-1])
 
 
+def answered(comments: list[dict]) -> bool:
+    """devloop asked (or gave up) on this task and you have replied since."""
+    return any(is_bot(c) for c in comments) and not waiting_on_human(comments)
+
+
 def format_comments(comments: list[dict], trusted_uids: list[str]) -> str:
     parts = []
     for c in comments:
@@ -1513,7 +1519,9 @@ class Devloop:
 
     # ------------------------------------------------------------ refine
 
-    def refine(self) -> None:
+    def refine(self, answered_only: bool = False) -> None:
+        """Spec MVP Backlog tasks. answered_only (overnight build): only tasks devloop asked about
+        and you have answered since, so new questions arrive with the evening refine, not all night."""
         done = 0
         for s in self.in_section("backlog"):
             if self.stop or done >= self.cfg.max_refine_per_run:
@@ -1524,6 +1532,8 @@ class Devloop:
             if waiting_on_human(comments):
                 log(f"{s.key}: waiting for your reply")
                 continue
+            if answered_only and not answered(comments):
+                continue                      # new task: the evening refine specs it
             log(f"{s.key}: refine '{s.title}'")
             done += 1
             if self.dry:
@@ -1844,7 +1854,8 @@ class Runner:
         if offset:
             self.state.put("tg_offset", offset)
 
-    def cycle(self, triage: bool, refine: bool, implement: bool) -> bool:
+    def cycle(self, triage: bool, refine: str, implement: bool) -> bool:
+        """refine: "all" (every Backlog task), "answered" (only ones you answered) or "" (none)."""
         """One pass over every app. Returns True when Claude failed and the rest should wait."""
         for loop in self.loops():
             log(f"== {loop.label}")
@@ -1855,7 +1866,7 @@ class Runner:
                 if triage:
                     loop.triage()
                 if refine:
-                    loop.refine()
+                    loop.refine(answered_only=refine == "answered")
                 if implement:
                     loop.implement()
             except SystemExit as e:        # e.g. a shared project, or a section was renamed
@@ -1886,13 +1897,13 @@ class Runner:
 
     def run_all(self) -> None:
         self.poll_telegram()
-        self.cycle(triage=True, refine=True, implement=True)
+        self.cycle(triage=True, refine="all", implement=True)
         self.prune_runs()
 
     def run_refine(self) -> None:
         """Evening: spec the backlog, so questions reach you before bed."""
         self.poll_telegram()
-        self.cycle(triage=False, refine=True, implement=False)
+        self.cycle(triage=False, refine="all", implement=False)
 
     def run_inbox(self) -> None:
         """Daytime: Telegram answers and feedback only. No Claude."""
@@ -1902,7 +1913,7 @@ class Runner:
         self.poll_telegram()
 
     def run_build(self) -> None:
-        """Night: loop until build_until. Each cycle: answers, sync, feedback, refine, implement."""
+        """Night: loop until build_until. Each cycle: answers, sync, feedback, answered refines, implement."""
         tz = zoneinfo.ZoneInfo(self.base.timezone)
         deadline = next_deadline(dt.datetime.now(tz), self.base.build_until)
         log(f"build: until {deadline:%Y-%m-%d %H:%M %Z}")
@@ -1917,7 +1928,7 @@ class Runner:
             if not allow:
                 log("build: too close to the end to start coding; refine only")
             self.poll_telegram()
-            stopped = self.cycle(triage=True, refine=True, implement=allow)
+            stopped = self.cycle(triage=True, refine="answered", implement=allow)
             if self.dry:
                 break
             pause = self.base.failure_backoff_min if stopped else self.base.build_poll_min

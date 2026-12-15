@@ -6,10 +6,12 @@
 
 | When (America/New_York) | Mode | What happens |
 |---|---|---|
-| 6 PM | `refine` | Specs the MVP Backlog, so questions reach you before bed. |
-| 11 PM to 7 AM | `build` | Loops every 10 minutes: your Telegram answers, sync, feedback triage, refine, implement. Doesn't start coding a task when it could run past 7 AM. After a Claude failure or a usage limit it waits 30 minutes. |
+| 6 PM | `refine` | Specs new MVP Backlog tasks (`max_refine_per_run`, 3 by default), so questions reach you before bed. |
+| 11 PM to 7 AM | `build` | Loops every 10 minutes: your Telegram answers, sync, feedback triage, re-refine the tasks you answered (never new ones, so no new questions overnight), implement. Doesn't start coding a task when it could run past 7 AM. After a Claude failure or a usage limit it waits 30 minutes. |
 | 7:30 AM | `summary` | What was released, merged and opened, fix tasks made from your feedback, what waits on you, PRs to review with the `develop` preview, and problems. On Telegram, and in the log. |
 | Every 15 min | `inbox` | Reads Telegram only: answers and feedback. No Claude. |
+
+Answer the evening questions on the tasks you want built: those get specced and coded that night. To run refine and then build by hand, wait for the first to finish: `sudo systemctl start devloop@refine && sudo systemctl start --no-block devloop@build`.
 
 The times are `devloop_*_at` in `group_vars/all.yml`. Only one mode runs at a time; one that starts while another runs exits at once (the build reads Telegram itself each cycle). There is no "tonight" flag: anything in MVP Backlog and Ready is fair game, so keep tasks you don't want worked on in another section, like `v1 Backlog`.
 

@@ -319,6 +319,25 @@ class Refine(Base):
         self.assertEqual(self.calls, [])
 
 
+    def test_build_refines_only_answered_tasks(self):
+        self.td.task("NEW", "backlog")                      # never refined
+        self.td.task("WAIT", "backlog")                     # asked, no reply
+        self.td.comment("WAIT", "questions")
+        self.td.task("ANS", "backlog")                      # asked, you replied
+        self.td.comment("ANS", "questions")
+        self.td.comments_["ANS"].append({"content": "ok", "posted_uid": "1", "posted_at": "zz"})
+        self.replies["refine"] = {"outcome": "ready", "spec": "## Context\nx\n## Size\nS", "summary": "ok"}
+        self.loop.load()
+        self.loop.refine(answered_only=True)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.td.section_of("ANS"), "ready")
+        self.assertEqual(self.td.section_of("NEW"), "backlog")
+        # The evening refine still takes new tasks.
+        self.loop.load()
+        self.loop.refine()
+        self.assertEqual(self.td.section_of("NEW"), "ready")
+
+
 class Implement(Base):
     def test_review_passes_then_fix_then_pr(self):
         self.td.task("T3", "ready")
@@ -488,7 +507,7 @@ class RunnerTests(Base):
         self.td.task("T10", "ready")
         self.git.porcelain = ""
         self.replies["implement"] = {"outcome": "done"}     # changed no files -> failure
-        self.assertTrue(self.runner().cycle(triage=True, refine=True, implement=True))
+        self.assertTrue(self.runner().cycle(triage=True, refine="all", implement=True))
 
 
 class GitFormats(unittest.TestCase):
