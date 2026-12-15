@@ -971,7 +971,7 @@ def usage_limit(proc: subprocess.CompletedProcess) -> str | None:
 
 
 def run_claude(cfg: Config, mode: str, cwd: Path, git_dir: Path, prompt: str, run_dir: Path,
-               local: bool = False) -> dict:
+               local: bool = False, label: str = "") -> dict:
     result = run_dir / "result.json"
     (run_dir / "prompt.txt").write_text(prompt)
     wt_rule = f"/{cwd}/**"           # absolute paths take a leading // in permission rules
@@ -1025,7 +1025,8 @@ def run_claude(cfg: Config, mode: str, cwd: Path, git_dir: Path, prompt: str, ru
         raise ClaudeFailed(f"timed out after {timeout} minutes") from None
     (run_dir / "claude.json").write_text(proc.stdout)
     (run_dir / "claude.err").write_text(proc.stderr)
-    log(f"  claude exited {proc.returncode} after {int(time.monotonic() - started)}s")
+    who = f"ollama {label or mode}" if local else f"claude {label or mode}"
+    log(f"  {who} exited {proc.returncode} after {int(time.monotonic() - started)}s")
     if not result.is_file():
         limit = None if local else usage_limit(proc)
         if limit:
@@ -1406,11 +1407,13 @@ class Devloop:
                 log(f"ollama: {self.cfg.ollama_model} not reachable at {self.cfg.ollama_url}; using Claude")
         return self._ollama
 
-    def claude(self, mode: str, wt: Path, prompt: str, run_dir: Path, local: bool = False) -> dict:
+    def claude(self, mode: str, wt: Path, prompt: str, run_dir: Path, local: bool = False,
+               label: str = "") -> dict:
+        """label names the run in the log, like "qe review"; it defaults to the mode."""
         git_dir = self.git.prepare(wt)
         if local:
             try:
-                return run_claude(self.cfg, mode, wt, git_dir, prompt, run_dir, local=True)
+                return run_claude(self.cfg, mode, wt, git_dir, prompt, run_dir, local=True, label=label)
             except ClaudeFailed as e:
                 if mode == "implement":
                     raise           # counted as a failure; the retry goes to Claude
@@ -1419,7 +1422,7 @@ class Devloop:
                 run_dir.mkdir(exist_ok=True)
                 prompt = prompt.replace(str(run_dir.parent / "result.json"), str(run_dir / "result.json"))
                 git_dir = self.git.prepare(wt)
-        return run_claude(self.cfg, mode, wt, git_dir, prompt, run_dir)
+        return run_claude(self.cfg, mode, wt, git_dir, prompt, run_dir, label=label)
 
     # ------------------------------------------------------------ sync
 
@@ -1629,7 +1632,8 @@ class Devloop:
                     extra=self.cfg.extra_context, body=s.body, history=review_history(rounds),
                     checklist=checklist, result=rd / "result.json")
                 try:
-                    rev = self.claude("review", wt, prompt, rd, local=self.use_local("review"))
+                    rev = self.claude("review", wt, prompt, rd, local=self.use_local("review"),
+                                      label=f"{role} review" + (f" (round {n})" if n > 1 else ""))
                 except (ClaudeFailed, RuntimeError, OSError) as e:
                     entry["errors"][role] = str(e)
                     log(f"  review round {n} {role} failed: {e}")
@@ -1653,7 +1657,8 @@ class Devloop:
                 prompt = FIX_PROMPT.format(
                     repo=s.repo, branch=s.branch, base=s.base, title=s.title, extra=self.cfg.extra_context,
                     body=s.body, findings=findings_text(entry["findings"]), result=fd / "result.json")
-                fix = self.claude("fix", wt, prompt, fd, local=self.use_local("fix", s))
+                fix = self.claude("fix", wt, prompt, fd, local=self.use_local("fix", s),
+                                  label="fix" + (f" (round {n})" if n > 1 else ""))
                 if fix["outcome"] == "needs_human":
                     raise ClaudeFailed("the fix needs a decision: " + "; ".join(q.get("question", "") for q in fix["questions"]))
                 entry["fix_notes"] = fix.get("notes", "")

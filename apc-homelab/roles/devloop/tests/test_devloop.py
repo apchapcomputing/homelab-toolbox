@@ -275,11 +275,12 @@ class Base(unittest.TestCase):
         self.td, self.gh, self.git, self.tg = FakeTD(), FakeGH(), FakeGit(self.tmp), FakeTG()
         self.state = dl.State(Path(self.tmp) / "state.json")
         self.loop = dl.Devloop(self.cfg, self.td, self.gh, self.git, False, self.state, self.tg, "Questward")
-        self.calls, self.replies = [], {}
+        self.calls, self.replies, self.labels = [], {}, []
         orig = dl.run_claude
 
-        def fake(cfg, mode, cwd, git_dir, prompt, run_dir, local=False):
+        def fake(cfg, mode, cwd, git_dir, prompt, run_dir, local=False, label=""):
             self.calls.append((mode, local, prompt))
+            self.labels.append(label or mode)
             r = self.replies.get(mode)
             if callable(r):
                 r = r(prompt, local)
@@ -360,6 +361,8 @@ class Implement(Base):
         self.loop.load()
         self.loop.implement()
         self.assertEqual(self.modes(), ["implement", "review", "review", "review", "fix", "review", "review", "review"])
+        self.assertEqual(self.labels, ["implement", "qe review", "prodsec review", "ux review", "fix",
+                                       "qe review (round 2)", "prodsec review (round 2)", "ux review (round 2)"])
         self.assertEqual(self.td.section_of("T3"), "review")
         body = self.gh.opened[0]["body"]
         self.assertIn("## Automated review", body)
