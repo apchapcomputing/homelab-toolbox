@@ -1149,9 +1149,7 @@ def questions_telegram(label: str, title: str, mode: str, url: str, questions: l
         if _q(q, "default"):
             block += f"\n👉 <i>Suggested:</i> {e(_q(q, 'default'))}"
         out.append(block)
-    out.append("<b>Reply to this message</b> with <b>ok</b> to take every suggestion, or answer by "
-               "number, like <code>2: no, keep it</code>.\n"
-               f'<a href="{html.escape(url, quote=True)}">Open in Todoist</a>')
+    out.append(f'<a href="{html.escape(url, quote=True)}">Open in Todoist</a>')
     return "\n\n".join(out)
 
 

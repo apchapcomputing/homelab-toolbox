@@ -556,6 +556,7 @@ class QuestionFormat(unittest.TestCase):
         self.assertIn("<b>2.</b> No topic here?", msg)
         self.assertNotIn("It is more than a day", msg)          # the why stays in Todoist
         self.assertIn('href="https://t/x?a=1&amp;b=2"', msg)
+        self.assertNotIn("Reply to this message", msg)
 
     def test_todoist_comment_has_the_why(self):
         c = dl.questions_comment("refine", self.QS)
