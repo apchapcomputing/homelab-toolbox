@@ -138,13 +138,15 @@ Follow the login prompt, then type `/exit`.
 ### 6. Dry run, then turn it on
 
 ```bash
-sudo systemd-run --wait --pipe -p User=agent -p StateDirectory=devloop \
+sudo systemctl reset-failed devloop-dryrun 2>/dev/null
+sudo systemd-run --unit=devloop-dryrun --wait -p User=agent -p StateDirectory=devloop \
   -p InaccessiblePaths="-/srv/vaults -/home/agent/.ssh -/home/agent/.config/gh" \
   -p LoadCredential=github-token:/etc/devloop/github-token \
   -p LoadCredential=todoist-token:/etc/devloop/todoist-token \
   /usr/local/bin/devloop --dry-run
+sudo journalctl -u devloop-dryrun -n 100 --no-pager -o cat
 ```
-It prints the task count per section and what it would do. Add `--mode build` (or `refine`, `summary`) to see one mode; a dry build does one cycle. Delete or move any placeholder tasks out of MVP Backlog first, because devloop will try to refine every task there. Then set `start_devloop: true` and re-run `--tags devloop`.
+Don't add `--pipe`: it fails with `status=208/STDIN`. The output goes to the journal, which the last command shows. It prints the task count per section and what it would do. Add `--mode build` (or `refine`, `summary`) to see one mode; a dry build does one cycle. Delete or move any placeholder tasks out of MVP Backlog first, because devloop will try to refine every task there. Then set `start_devloop: true` and re-run `--tags devloop`.
 
 ## Changing or adding apps
 
