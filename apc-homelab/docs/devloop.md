@@ -42,9 +42,9 @@ There are no labels. **"Needs your attention" means the task is in MVP Backlog a
 2. **Triage** (build, and `all`). Your Telegram messages that aren't replies to a question are feedback. A read-only Claude run turns them into small fix tasks: specified ones go straight to Ready, unclear ones to MVP Backlog so refine asks you. Fix tasks run before the others. With more than one app, start the message with the app's name (`Questward: the logo is too big`); devloop asks if you don't.
 3. **Refine** (up to 3 per run). MVP Backlog tasks where you have the last word, or nobody has commented. Claude reads the repo read-only and writes the spec: context, acceptance criteria, implementation notes, test plan, dependencies, out of scope, size. devloop writes it into the task description and keeps your original text under `## Original request`. Fully specified → Ready. Something unknown → a comment with numbered questions, each with a suggested default, also sent on Telegram; the task stays in MVP Backlog.
 4. **Implement** (build and `all`, 1 per cycle). Ready tasks whose `## Dependencies` are done, including tasks refined a moment ago. For each:
-   1. **Code.** A fresh worktree off `develop` (created from `main` the first time). Claude edits and runs the repo's tests. devloop commits.
+   1. **Code.** A fresh worktree off `develop` (created from `main` the first time). Claude edits and runs the repo's tests, and adds any product decision the task settles (a flow, a rule, the data model, copy, an answer you gave) to `docs/prd.md`. devloop commits.
    2. **Review passes.** Separate, fresh, read-only Claude sessions read the diff against `develop`, the spec, `CLAUDE.md` and `REVIEW.md`, each with its own checklist, and return findings by severity:
-      - **QE** (always): acceptance criteria, bugs and edge cases, real tests, nothing weakened, scope creep.
+      - **QE** (always): acceptance criteria, bugs and edge cases, real tests, nothing weakened, scope creep, and `docs/prd.md` updated with the decisions the change makes (missing ones are a medium finding, so the fix adds them).
       - **prodsec** (always): auth and authorization, injection, SSRF, secrets, new dependencies, changed scripts.
       - **devops** (when `package.json`, a lockfile, Docker, Vercel or Next config, migrations or SQL change): still builds and deploys, env vars documented, migrations safe.
       - **UX** (when `.tsx`/`.jsx`/CSS or `components/`, `pages/`, `styles/`, `public/` change): existing components, loading/empty/error states, accessibility, mobile.
@@ -62,6 +62,8 @@ There are no labels. **"Needs your attention" means the task is in MVP Backlog a
 Each Claude run is a new session, so the task has to carry everything. If a coding run fails, devloop puts the task back and stops for that run (the build loop waits 30 minutes), which keeps usage limits from draining. After 2 failures it comments with the error and the run folder, sends it on Telegram, and leaves the task in MVP Backlog.
 
 **Dependencies.** Refine writes `todoist:<id>` lines under `## Dependencies`, using ids it is shown for the other tasks on the board. A task is skipped while a dependency is still on the board and is neither in Live Production nor merged into `develop`.
+
+**The PRD grows with the code.** `docs/prd.md` changes in the same PR as the code it describes, so the PRD on `develop` matches what's built, and every later refine and coding run reads it. Refine stays read-only and never edits it. The fewer gaps the PRD has, the fewer questions refine asks.
 
 Subtasks are ignored. Put what a task needs in its own description.
 

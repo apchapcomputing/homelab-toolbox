@@ -581,6 +581,10 @@ class QuestionFormat(unittest.TestCase):
             self.assertEqual(body["text"].count("<b>"), body["text"].count("</b>"))
             self.assertEqual(body["parse_mode"], "HTML")
 
+    def test_implement_keeps_the_prd_current(self):
+        self.assertIn("Keep docs/prd.md current", dl.IMPLEMENT_PROMPT)
+        self.assertIn("docs/prd.md", dl.REVIEW_ROLES["qe"][1])
+
     def test_prompts_ask_for_plain_questions(self):
         for p in (dl.REFINE_PROMPT, dl.IMPLEMENT_PROMPT, dl.TRIAGE_PROMPT, dl.FIX_PROMPT):
             self.assertIn('"topic": 2 to 5 words', p)
