@@ -1134,8 +1134,6 @@ def questions_comment(mode: str, questions: list[dict]) -> str:
         if _q(q, "why"):
             block.append(f"_Why: {_q(q, 'why')}_")
         out.append("\n".join(block))
-    out.append("Reply with a comment: **ok** takes every suggestion, or answer by number, "
-               "like \"2: no, keep it\". I pick this task up again on my next run.")
     return "\n\n".join(out)
 
 

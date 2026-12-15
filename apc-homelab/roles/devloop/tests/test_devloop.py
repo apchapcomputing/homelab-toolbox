@@ -563,6 +563,7 @@ class QuestionFormat(unittest.TestCase):
         self.assertIn("**1. Split the task**", c)
         self.assertIn("→ Suggested: Yes.", c)
         self.assertIn("_Why: It is more than a day._", c)
+        self.assertNotIn("Reply with a comment", c)
 
     def test_long_html_splits_between_questions(self):
         tg = dl.Telegram.__new__(dl.Telegram)
