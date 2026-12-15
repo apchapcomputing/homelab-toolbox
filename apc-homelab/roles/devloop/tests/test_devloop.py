@@ -104,6 +104,10 @@ class RunClaude(unittest.TestCase):
         self.assertEqual(args[args.index("--setting-sources") + 1], "project,local")
         self.assertEqual(args[-3:], ["--permission-mode", "dontAsk", "review this"])
         self.assertIn("Bash(git diff:*)", args[args.index("--allowedTools") + 1])
+        # Write(path) rules don't match in Claude Code; the result file needs an Edit(path) rule.
+        allowed = args[args.index("--allowedTools") + 1].split(",")
+        self.assertIn("Edit(/" + str(self.tmp / "run" / "result.json") + ")", allowed)
+        self.assertFalse([a for a in allowed if a.startswith("Write(")])
         self.assertIn("Edit(/" + str(self.tmp / "wt") + "/.husky/**)", args[args.index("--disallowedTools") + 1])
         env = (self.tmp / "env.txt").read_text()
         self.assertIn("ANTHROPIC_BASE_URL=http://gpu:11434", env)

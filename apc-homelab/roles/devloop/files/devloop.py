@@ -941,7 +941,9 @@ def run_claude(cfg: Config, mode: str, cwd: Path, git_dir: Path, prompt: str, ru
     result = run_dir / "result.json"
     (run_dir / "prompt.txt").write_text(prompt)
     wt_rule = f"/{cwd}/**"           # absolute paths take a leading // in permission rules
-    allowed = ["Read", "Glob", "Grep", f"Write(/{result})"]
+    # Path-scoped allow rules for the Write tool are Edit(...) rules: Claude Code ignores Write(path)
+    # here, and a run that can't write result.json fails after doing all its work.
+    allowed = ["Read", "Glob", "Grep", f"Edit(/{result})"]
     if mode in ("refine", "triage"):
         tools = "Read,Glob,Grep,Write"
         timeout, turns = cfg.raw[f"{mode}_timeout_min"], cfg.raw[f"{mode}_max_turns"]
@@ -951,7 +953,7 @@ def run_claude(cfg: Config, mode: str, cwd: Path, git_dir: Path, prompt: str, ru
         timeout, turns = cfg.review_timeout_min, cfg.review_max_turns
     else:                                         # implement and fix
         tools = "Read,Glob,Grep,Edit,Write,Bash"
-        allowed += [f"Edit({wt_rule})", f"Write({wt_rule})"]
+        allowed += [f"Edit({wt_rule})"]
         allowed += [f"Bash({b})" for b in cfg.allowed_bash]
         timeout, turns = cfg.implement_timeout_min, cfg.implement_max_turns
     denied = [f"Edit(/{cwd}/{p}**)" for p in (".github/", ".husky/", ".claude/", ".git", ".env")]
