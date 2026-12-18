@@ -104,6 +104,10 @@ class RunClaude(unittest.TestCase):
         self.assertEqual(args[args.index("--setting-sources") + 1], "project,local")
         self.assertEqual(args[-3:], ["--permission-mode", "dontAsk", "review this"])
         self.assertIn("Bash(git diff:*)", args[args.index("--allowedTools") + 1])
+        # Write(path) rules don't match in Claude Code; the result file needs an Edit(path) rule.
+        allowed = args[args.index("--allowedTools") + 1].split(",")
+        self.assertIn("Edit(/" + str(self.tmp / "run" / "result.json") + ")", allowed)
+        self.assertFalse([a for a in allowed if a.startswith("Write(")])
         self.assertIn("Edit(/" + str(self.tmp / "wt") + "/.husky/**)", args[args.index("--disallowedTools") + 1])
         env = (self.tmp / "env.txt").read_text()
         self.assertIn("ANTHROPIC_BASE_URL=http://gpu:11434", env)
@@ -255,9 +259,9 @@ class FakeTG:
     def __init__(self):
         self.sent, self.pending = [], []
 
-    def send(self, text):
+    def send(self, text, html=False):
         self.sent.append(text)
-        return 1000 + len(self.sent)
+        return [1000 + len(self.sent)]
 
     def updates(self, offset):
         return self.pending
@@ -271,11 +275,12 @@ class Base(unittest.TestCase):
         self.td, self.gh, self.git, self.tg = FakeTD(), FakeGH(), FakeGit(self.tmp), FakeTG()
         self.state = dl.State(Path(self.tmp) / "state.json")
         self.loop = dl.Devloop(self.cfg, self.td, self.gh, self.git, False, self.state, self.tg, "Questward")
-        self.calls, self.replies = [], {}
+        self.calls, self.replies, self.labels = [], {}, []
         orig = dl.run_claude
 
-        def fake(cfg, mode, cwd, git_dir, prompt, run_dir, local=False):
+        def fake(cfg, mode, cwd, git_dir, prompt, run_dir, local=False, label=""):
             self.calls.append((mode, local, prompt))
+            self.labels.append(label or mode)
             r = self.replies.get(mode)
             if callable(r):
                 r = r(prompt, local)
@@ -315,6 +320,25 @@ class Refine(Base):
         self.assertEqual(self.calls, [])
 
 
+    def test_build_refines_only_answered_tasks(self):
+        self.td.task("NEW", "backlog")                      # never refined
+        self.td.task("WAIT", "backlog")                     # asked, no reply
+        self.td.comment("WAIT", "questions")
+        self.td.task("ANS", "backlog")                      # asked, you replied
+        self.td.comment("ANS", "questions")
+        self.td.comments_["ANS"].append({"content": "ok", "posted_uid": "1", "posted_at": "zz"})
+        self.replies["refine"] = {"outcome": "ready", "spec": "## Context\nx\n## Size\nS", "summary": "ok"}
+        self.loop.load()
+        self.loop.refine(answered_only=True)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.td.section_of("ANS"), "ready")
+        self.assertEqual(self.td.section_of("NEW"), "backlog")
+        # The evening refine still takes new tasks.
+        self.loop.load()
+        self.loop.refine()
+        self.assertEqual(self.td.section_of("NEW"), "ready")
+
+
 class Implement(Base):
     def test_review_passes_then_fix_then_pr(self):
         self.td.task("T3", "ready")
@@ -337,6 +361,8 @@ class Implement(Base):
         self.loop.load()
         self.loop.implement()
         self.assertEqual(self.modes(), ["implement", "review", "review", "review", "fix", "review", "review", "review"])
+        self.assertEqual(self.labels, ["implement", "qe review", "prodsec review", "ux review", "fix",
+                                       "qe review (round 2)", "prodsec review (round 2)", "ux review (round 2)"])
         self.assertEqual(self.td.section_of("T3"), "review")
         body = self.gh.opened[0]["body"]
         self.assertIn("## Automated review", body)
@@ -484,8 +510,82 @@ class RunnerTests(Base):
         self.td.task("T10", "ready")
         self.git.porcelain = ""
         self.replies["implement"] = {"outcome": "done"}     # changed no files -> failure
-        self.assertTrue(self.runner().cycle(triage=True, refine=True, implement=True))
+        self.assertTrue(self.runner().cycle(triage=True, refine="all", implement=True))
+
+
+class GitFormats(unittest.TestCase):
+    """pin_config must keep a SHA-256 clone readable (the first real run broke on this)."""
+
+    def test_sha256_clone_survives_pin_config(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "remote.git"
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "GIT_CONFIG_GLOBAL": "/dev/null",
+                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
+            sh = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd, env=env, check=True,
+                                                     capture_output=True, text=True).stdout
+            sh("init", "-q", "-b", "main", "--object-format=sha256", str(remote))
+            sh("commit", "-q", "--allow-empty", "-m", "x", cwd=remote)
+            cfg = dl.Config({**dl.DEFAULTS, "workdir": tmp, "git_base_url": "file://" + tmp})
+            git = dl.Git(cfg, "token")
+            git.sync("remote")                 # clones file://<tmp>/remote.git
+            path = git.clone_path("remote")
+            self.assertEqual(git.formats[path], {"objectformat": "sha256"})
+            git.sync("remote")                 # fetch --prune after a pin: failed before the fix
+            self.assertEqual(git.run("rev-parse", "--show-object-format", cwd=path).strip(), "sha256")
+            self.assertEqual(len(git.run("rev-parse", "origin/main", cwd=path).strip()), 64)
+            # A fresh devloop process (no memory of the clone) reads the pinned config correctly too.
+            again = dl.Git(cfg, "token")
+            again.sync("remote")
+            self.assertEqual(again.formats[path], {"objectformat": "sha256"})
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuestionFormat(unittest.TestCase):
+    QS = [{"topic": "Split the task", "question": "Split this into three smaller tasks?",
+           "default": "Yes. This one covers quests & stages <first>.", "why": "It is more than a day."},
+          {"question": "No topic here?", "default": ""}]
+
+    def test_telegram_is_escaped_html_with_topics_and_suggestions(self):
+        msg = dl.questions_telegram("Questward", "B002 · Data <model>", "refine", "https://t/x?a=1&b=2", self.QS)
+        self.assertIn("<b>B002 · Data &lt;model&gt;</b>", msg)
+        self.assertIn("2 questions before I can refine it", msg)
+        self.assertIn("<b>1. Split the task</b>\nSplit this into three smaller tasks?", msg)
+        self.assertIn("👉 <i>Suggested:</i> Yes. This one covers quests &amp; stages &lt;first&gt;.", msg)
+        self.assertIn("<b>2.</b> No topic here?", msg)
+        self.assertNotIn("It is more than a day", msg)          # the why stays in Todoist
+        self.assertIn('href="https://t/x?a=1&amp;b=2"', msg)
+        self.assertNotIn("Reply to this message", msg)
+
+    def test_todoist_comment_has_the_why(self):
+        c = dl.questions_comment("refine", self.QS)
+        self.assertIn("**1. Split the task**", c)
+        self.assertIn("→ Suggested: Yes.", c)
+        self.assertIn("_Why: It is more than a day._", c)
+        self.assertNotIn("Reply with a comment", c)
+
+    def test_long_html_splits_between_questions(self):
+        tg = dl.Telegram.__new__(dl.Telegram)
+        tg.chat_id, sent = 5, []
+        tg._call = lambda method, body: sent.append(body) or {"message_id": len(sent)}
+        qs = [{"topic": f"T{i}", "question": "x" * 900, "default": "y"} for i in range(8)]
+        ids = tg.send(dl.questions_telegram("A", "t", "refine", "https://u", qs), html=True)
+        self.assertEqual(ids, list(range(1, len(sent) + 1)))
+        self.assertGreater(len(sent), 1)
+        for body in sent:
+            self.assertLessEqual(len(body["text"]), 4000)
+            self.assertEqual(body["text"].count("<b>"), body["text"].count("</b>"))
+            self.assertEqual(body["parse_mode"], "HTML")
+
+    def test_implement_keeps_the_prd_current(self):
+        self.assertIn("Keep docs/prd.md current", dl.IMPLEMENT_PROMPT)
+        self.assertIn("docs/prd.md", dl.REVIEW_ROLES["qe"][1])
+
+    def test_prompts_ask_for_plain_questions(self):
+        for p in (dl.REFINE_PROMPT, dl.IMPLEMENT_PROMPT, dl.TRIAGE_PROMPT, dl.FIX_PROMPT):
+            self.assertIn('"topic": 2 to 5 words', p)
+
