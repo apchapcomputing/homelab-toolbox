@@ -22,19 +22,43 @@
     },
     {
       "parameters": {
+        "method": "GET",
         "url": "https://api.todoist.com/api/v1/tasks",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "cursor",
+                    "value": "={{ $response.body.next_cursor }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.next_cursor }}",
+              "limitPagesFetched": true,
+              "maxRequests": 50
+            }
+          }
+        },
         "sendQuery": true,
         "queryParameters": {
           "parameters": [
             {
               "name": "project_id",
               "value": "6hv2jrpWj9QgvfR4"
+            },
+            {
+              "name": "limit",
+              "value": "200"
             }
           ]
-        },
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "options": {}
+        }
       },
       "name": "Get open tasks",
       "type": "n8n-nodes-base.httpRequest",
@@ -48,11 +72,14 @@
           "id": "D96A1IClxkGuBtRs",
           "name": "Todoist API token"
         }
-      }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
     },
     {
       "parameters": {
-        "jsCode": "// Task text is data. Only a URL is taken from it; nothing in it is ever run.\nconst out = [];\nfor (const item of $input.first().json.results ?? []) {\n  if ((item.labels ?? []).includes('failed')) continue;   // remove the label to retry\n  const text = item.content ?? '';\n  const md = text.match(/\\[[^\\]]*\\]\\((https?:\\/\\/[^)\\s]+)\\)/);\n  const bare = text.match(/https?:\\/\\/[^\\s)]+/);\n  const url = md ? md[1] : (bare ? bare[0] : null);\n  if (url) out.push({ json: { taskId: item.id, url } });\n}\nreturn out;"
+        "jsCode": "// Task text is data. Only a URL is taken from it; nothing in it is ever run.\n// Skips tasks that are failed, already saved, or claimed by a run that is still alive.\nconst STALE_MS = 6 * 3600 * 1000;   // a claim older than this belonged to a run that died\nconst seen = new Set();\nconst out = [];\nfor (const page of $input.all()) {                 // one item per Todoist page\n  for (const t of page.json.results ?? []) {\n    if (seen.has(t.id)) continue;\n    seen.add(t.id);\n    const labels = t.labels ?? [];\n    if (labels.includes('failed') || labels.includes('saved')) continue;   // remove 'failed' to retry\n    if (labels.includes('capturing')) {\n      const age = Date.now() - Date.parse(t.updated_at ?? '');\n      if (!(age > STALE_MS)) continue;\n    }\n    const text = t.content ?? '';\n    const md = text.match(/\\[[^\\]]*\\]\\((https?:\\/\\/[^)\\s]+)\\)/);\n    const bare = text.match(/https?:\\/\\/[^\\s)]+/);\n    const url = md ? md[1] : (bare ? bare[0] : null);\n    if (url) out.push({ json: { taskId: t.id, url } });\n  }\n}\nreturn out;"
       },
       "name": "Pick links",
       "type": "n8n-nodes-base.code",
@@ -77,23 +104,194 @@
     },
     {
       "parameters": {
+        "method": "GET",
+        "url": "=https://api.todoist.com/api/v1/tasks/{{ $json.taskId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "name": "Get task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        100
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "D96A1IClxkGuBtRs",
+          "name": "Todoist API token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Re-read the task right before claiming it. The list above can be hours old by now,\n// because an earlier task in this run may have taken up to an hour.\nconst STALE_MS = 6 * 3600 * 1000;\nconst t = $('One at a time').item.json;\nconst r = $json;\nconst skip = (why) => ({ json: { ok: false, taskId: t.taskId, why } });\nif (r.statusCode !== 200 || !r.body || typeof r.body !== 'object') {\n  return skip('could not read task: ' + (r.statusCode ?? r.error?.message ?? r.error ?? 'no response'));\n}\nconst task = r.body;\nif (task.checked || task.completed_at) return skip('already completed');\nconst labels = task.labels ?? [];\nif (labels.includes('failed') || labels.includes('saved')) return skip('already handled');\nlet reclaimed = false;\nif (labels.includes('capturing')) {\n  const age = Date.now() - Date.parse(task.updated_at ?? '');\n  if (!(age > STALE_MS)) return skip('another run holds the claim');\n  reclaimed = true;\n}\nconst baseLabels = labels.filter((l) => l !== 'capturing');\nreturn { json: { ok: true, taskId: t.taskId, url: t.url, baseLabels, claimLabels: [...baseLabels, 'capturing'], reclaimed } };",
+        "mode": "runOnceForEachItem"
+      },
+      "name": "Check claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "claimed",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Claimed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1320,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.todoist.com/api/v1/tasks/{{ $json.taskId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ labels: $json.claimLabels }) }}"
+      },
+      "name": "Claim task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        0
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "D96A1IClxkGuBtRs",
+          "name": "Todoist API token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Entry point of the fetch loop: first try after a claim, or the next try after a Wait.\nconst j = $json;\nif (j.route === 'retry') {\n  return { json: { taskId: j.taskId, url: j.url, baseLabels: j.baseLabels, attempt: j.attempt + 1 } };\n}\nconst s = $('Check claim').item.json;\nreturn { json: { taskId: s.taskId, url: s.url, baseLabels: s.baseLabels, attempt: 1 } };",
+        "mode": "runOnceForEachItem"
+      },
+      "name": "Attempt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        0
+      ]
+    },
+    {
+      "parameters": {
         "method": "POST",
         "url": "http://127.0.0.1:8080/fetch",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ url: $json.url }) }}",
         "options": {
-          "timeout": 3600000
+          "timeout": 3600000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
         }
       },
       "name": "Fetch transcript",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        880,
-        -100
+        1980,
+        0
       ],
-      "onError": "continueErrorOutput"
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Decide what a fetcher answer means: ok, retry later, or give up.\nconst MAX_ATTEMPTS = 4;                       // 1 try + 3 retries\nconst BASE_S = 30;                            // waits of ~30 s, ~2 min, ~8 min (x4 each time, +-20%)\nconst TEMPORARY = new Set([408, 409, 425, 429, 500, 502, 503, 504]);\nlet s;\ntry { s = $('Attempt').item.json; } catch (e) { s = $('Attempt').last().json; }\nconst r = $json;\nconst base = { taskId: s.taskId, url: s.url, baseLabels: s.baseLabels, attempt: s.attempt };\nconst status = r.statusCode;                  // undefined: no answer at all (connection error, timeout)\nconst body = r.body && typeof r.body === 'object' ? r.body : {};\n\nif (status === 200 && body.note && body.filename) {\n  return { json: { ...base, route: 'ok', filename: body.filename, note: body.note, title: body.title, transcript: body.transcript } };\n}\n\nlet reason, temporary;\nif (status === undefined) {\n  reason = 'fetcher gave no answer: ' + String(r.error?.message ?? r.error ?? 'unknown');\n  temporary = true;\n} else if (status === 200) {\n  reason = 'fetcher answered without a note';\n  temporary = false;\n} else {\n  reason = 'fetcher ' + status + ': ' + String(body.error ?? '');\n  temporary = TEMPORARY.has(status);          // 400, 422 and the rest will fail the same way again\n}\nreason = reason.slice(0, 300);\n\nif (temporary && s.attempt < MAX_ATTEMPTS) {\n  let waitS = BASE_S * 4 ** (s.attempt - 1);\n  const retryAfter = Number(r.headers?.['retry-after']);\n  if (retryAfter > 0) waitS = Math.max(waitS, Math.min(retryAfter, 900));\n  waitS = Math.round(waitS * (0.8 + Math.random() * 0.4));\n  return { json: { ...base, route: 'retry', waitS, reason } };\n}\nconst message = (temporary ? 'Fetch failed after ' + s.attempt + ' attempts (' + reason + ').' : 'Fetch failed (' + reason + ').')\n  + ' Remove the failed label to retry.';\nreturn { json: { ...base, route: 'failed', failedLabels: [...s.baseLabels, 'failed'], message } };",
+        "mode": "runOnceForEachItem"
+      },
+      "name": "Classify fetch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ ({ ok: 0, retry: 1, failed: 2 })[$json.route] }}"
+      },
+      "name": "Route",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        2420,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": "={{ $json.waitS }}",
+        "unit": "seconds"
+      },
+      "name": "Back off",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2640,
+        -200
+      ],
+      "webhookId": "6f1c1b52-5a52-4a43-9a67-3c1f2c6d9e01"
     },
     {
       "parameters": {
@@ -109,8 +307,8 @@
       "type": "n8n-nodes-base.convertToFile",
       "typeVersion": 1.1,
       "position": [
-        1100,
-        -200
+        2640,
+        0
       ]
     },
     {
@@ -124,9 +322,68 @@
       "type": "n8n-nodes-base.readWriteFile",
       "typeVersion": 1,
       "position": [
-        1320,
-        -200
-      ]
+        2860,
+        0
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.todoist.com/api/v1/tasks/{{ $('Classify fetch').item.json.taskId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ labels: [...$('Classify fetch').item.json.baseLabels, 'saved'] }) }}"
+      },
+      "name": "Mark saved",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3080,
+        -100
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "D96A1IClxkGuBtRs",
+          "name": "Todoist API token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.todoist.com/api/v1/comments",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ task_id: $('Classify fetch').item.json.taskId, content: 'Saved to the vault inbox: ' + $('Classify fetch').item.json.filename }) }}"
+      },
+      "name": "Comment: saved to inbox",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3300,
+        -100
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "D96A1IClxkGuBtRs",
+          "name": "Todoist API token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
@@ -137,8 +394,8 @@
       "type": "n8n-nodes-base.ssh",
       "typeVersion": 1,
       "position": [
-        1540,
-        -200
+        3520,
+        -100
       ],
       "onError": "continueRegularOutput",
       "credentials": {
@@ -150,33 +407,50 @@
     },
     {
       "parameters": {
+        "jsCode": "// brain-run exits non-zero when the move or the Claude run failed. The note is already saved by then.\nconst s = $('Classify fetch').item.json;\nconst r = $json;\nconst failed = Boolean(r.error) || (r.code !== undefined && Number(r.code) !== 0);\nconst detail = String(r.error?.message ?? r.error ?? r.stderr ?? '').trim().slice(0, 300);\nconst message = failed\n  ? 'Not summarized yet' + (detail ? ': ' + detail : '') + '. The note is safe in the inbox; the hourly brain-run.timer retries the summary.'\n  : 'Summarized in Obsidian.';\nreturn { json: { taskId: s.taskId, summarized: !failed, message } };",
+        "mode": "runOnceForEachItem"
+      },
+      "name": "Summary result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3740,
+        -100
+      ]
+    },
+    {
+      "parameters": {
         "method": "POST",
         "url": "https://api.todoist.com/api/v1/comments",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ task_id: $('One at a time').first().json.taskId, content: 'Saved to the vault inbox: ' + $('Make file').first().binary.data.fileName + (($json.error || $json.code) ? ' (summary will be retried hourly)' : '') }) }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
-        "options": {}
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ task_id: $json.taskId, content: $json.message }) }}"
       },
-      "name": "Comment: saved",
+      "name": "Comment: summary",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1760,
-        -200
+        3960,
+        -100
       ],
       "credentials": {
         "httpHeaderAuth": {
           "id": "D96A1IClxkGuBtRs",
           "name": "Todoist API token"
         }
-      }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
         "method": "POST",
-        "url": "=https://api.todoist.com/api/v1/tasks/{{ $('One at a time').first().json.taskId }}/close",
+        "url": "=https://api.todoist.com/api/v1/tasks/{{ $('Summary result').item.json.taskId }}/close",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {}
@@ -185,65 +459,90 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1980,
-        -200
+        4180,
+        -100
       ],
       "credentials": {
         "httpHeaderAuth": {
           "id": "D96A1IClxkGuBtRs",
           "name": "Todoist API token"
         }
-      }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Both ways to fail end here: the fetch gave up (route 'failed'), or writing to the inbox failed.\nconst j = $json;\nif (j.route === 'failed') return { json: j };\nconst s = $('Classify fetch').item.json;\nconst why = String(j.error?.message ?? j.error ?? 'unknown').slice(0, 200);\nreturn { json: { taskId: s.taskId, failedLabels: [...s.baseLabels, 'failed'],\n  message: 'Fetched, but writing to the inbox failed (' + why + '). Remove the failed label to retry.' } };",
+        "mode": "runOnceForEachItem"
+      },
+      "name": "Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        200
+      ]
     },
     {
       "parameters": {
         "method": "POST",
-        "url": "=https://api.todoist.com/api/v1/tasks/{{ $('One at a time').first().json.taskId }}",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ labels: ['failed'] }) }}",
+        "url": "=https://api.todoist.com/api/v1/tasks/{{ $json.taskId }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
-        "options": {}
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ labels: $json.failedLabels }) }}"
       },
       "name": "Label failed",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1100,
-        100
+        3080,
+        200
       ],
       "credentials": {
         "httpHeaderAuth": {
           "id": "D96A1IClxkGuBtRs",
           "name": "Todoist API token"
         }
-      }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
         "method": "POST",
         "url": "https://api.todoist.com/api/v1/comments",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ task_id: $('One at a time').first().json.taskId, content: 'Fetch failed: ' + String($('Fetch transcript').first().json.error?.message ?? 'unknown').slice(0, 300) + '. Remove the failed label to retry.' }) }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
-        "options": {}
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ task_id: $('Failure').item.json.taskId, content: $('Failure').item.json.message }) }}"
       },
       "name": "Comment: failed",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1320,
-        100
+        3300,
+        200
       ],
       "credentials": {
         "httpHeaderAuth": {
           "id": "D96A1IClxkGuBtRs",
           "name": "Todoist API token"
         }
-      }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
     }
   ],
   "connections": {
@@ -285,6 +584,75 @@
         [],
         [
           {
+            "node": "Get task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get task": {
+      "main": [
+        [
+          {
+            "node": "Check claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check claim": {
+      "main": [
+        [
+          {
+            "node": "Claimed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claimed?": {
+      "main": [
+        [
+          {
+            "node": "Claim task",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "One at a time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim task": {
+      "main": [
+        [
+          {
+            "node": "Attempt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "One at a time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attempt": {
+      "main": [
+        [
+          {
             "node": "Fetch transcript",
             "type": "main",
             "index": 0
@@ -296,6 +664,28 @@
       "main": [
         [
           {
+            "node": "Classify fetch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify fetch": {
+      "main": [
+        [
+          {
+            "node": "Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route": {
+      "main": [
+        [
+          {
             "node": "Make file",
             "type": "main",
             "index": 0
@@ -303,7 +693,25 @@
         ],
         [
           {
-            "node": "Label failed",
+            "node": "Back off",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Back off": {
+      "main": [
+        [
+          {
+            "node": "Attempt",
             "type": "main",
             "index": 0
           }
@@ -325,6 +733,35 @@
       "main": [
         [
           {
+            "node": "Mark saved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark saved": {
+      "main": [
+        [
+          {
+            "node": "Comment: saved to inbox",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Comment: saved to inbox": {
+      "main": [
+        [
+          {
             "node": "Process (SSH)",
             "type": "main",
             "index": 0
@@ -336,14 +773,25 @@
       "main": [
         [
           {
-            "node": "Comment: saved",
+            "node": "Summary result",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Comment: saved": {
+    "Summary result": {
+      "main": [
+        [
+          {
+            "node": "Comment: summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Comment: summary": {
       "main": [
         [
           {
@@ -359,6 +807,17 @@
         [
           {
             "node": "One at a time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Failure": {
+      "main": [
+        [
+          {
+            "node": "Label failed",
             "type": "main",
             "index": 0
           }
