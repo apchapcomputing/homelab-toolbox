@@ -4,7 +4,8 @@
 #
 # One [[apps]] entry per Todoist project and the one GitHub repo its work goes into. Entries are
 # worked on in order. Optional keys per entry: name, base_branch, trusted_uids, extra_context,
-# max_review_rounds, sandbox_domains, [apps.sections]. Everything else comes from config.toml.
+# max_review_rounds, sandbox_domains, required_checks, checks_timeout_min, [apps.sections].
+# Everything else comes from config.toml.
 #
 # The GitHub token must be allowed to use every repo listed here.
 {% for app in devloop_apps %}
@@ -13,4 +14,7 @@
 name = {{ app.name | to_json }}
 todoist_project_id = {{ app.todoist_project_id | string | to_json }}
 repo = {{ app.repo | to_json }}
+{% if app.required_checks is defined %}
+required_checks = {{ app.required_checks | to_json }}
+{% endif %}
 {% endfor %}
