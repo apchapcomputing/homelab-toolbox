@@ -62,6 +62,38 @@ class Pure(unittest.TestCase):
         self.assertEqual(dl.review_passes_for(all4, ["supabase/migrations/1.sql"]), ["qe", "prodsec", "devops"])
         self.assertEqual(dl.review_passes_for([], ["app/page.tsx"]), [])
 
+    def test_checks_verdict(self):
+        v = dl.checks_verdict
+        self.assertEqual(v({}, []), ("missing", "no checks ran on this commit"))
+        self.assertEqual(v({"lint": "success", "test": "success"}, []), ("passed", "lint, test"))
+        self.assertEqual(v({"lint": "success", "test": "failure"}, []), ("failed", "test"))
+        self.assertEqual(v({"lint": "success", "test": "pending"}, []), ("pending", "test"))
+        req = ["lint", "test", "build"]
+        self.assertEqual(v({"lint": "success", "test": "success"}, req), ("missing", "build"))
+        self.assertEqual(v({"lint": "success", "test": "pending"}, req), ("pending", "test"))
+        self.assertEqual(v({"lint": "failure", "test": "pending"}, req), ("failed", "lint"))
+        # With required checks named, an unrelated check (say, an AI review) doesn't decide.
+        ok = {"lint": "success", "test": "success", "build": "success", "Claude review": "failure"}
+        self.assertEqual(v(ok, req)[0], "passed")
+        self.assertEqual(dl.worst("success", "failure"), "failure")
+        self.assertEqual(dl.worst("pending", "success"), "pending")
+
+    def test_review_verdict(self):
+        good = {"sha": "a" * 40, "passes": ["qe", "prodsec"], "outcome": "approve", "errors": {}}
+        self.assertTrue(dl.review_verdict([good], "a" * 40, ["qe", "prodsec"])[0])
+        self.assertTrue(dl.review_verdict([], "a" * 40, [])[0])          # reviews turned off
+        for rounds, sha, passes, why in (
+                ([], "a" * 40, ["qe"], "missing"),
+                ([good], "b" * 40, ["qe", "prodsec"], "stale"),
+                ([{**good, "errors": {"prodsec": "boom"}, "outcome": "incomplete"}], "a" * 40,
+                 ["qe", "prodsec"], "incomplete: prodsec"),
+                ([good], "a" * 40, ["qe", "prodsec", "ux"], "missing: ux"),
+                ([{**good, "outcome": "changes", "findings": [{"severity": "high"}]}], "a" * 40,
+                 ["qe", "prodsec"], "changes requested: 1")):
+            ok, text = dl.review_verdict(rounds, sha, passes)
+            self.assertFalse(ok, why)
+            self.assertIn(why, text)
+
     def test_telegram_answers_reach_claude_when_project_is_shared(self):
         comments = [{"content": f"{dl.BOT}\nI need answers", "posted_uid": "9"},
                     {"content": f"{dl.TG_MARK}\nuse the default", "posted_uid": "9"},
@@ -113,6 +145,28 @@ class RunClaude(unittest.TestCase):
         self.assertIn("ANTHROPIC_BASE_URL=http://gpu:11434", env)
         self.assertIn("ANTHROPIC_AUTH_TOKEN=ollama", env)
         self.assertEqual((self.tmp / "run" / "backend.txt").read_text(), "ollama qwen3.5\n")
+
+    def stub(self, body):
+        stub = self.tmp / "claude"
+        stub.write_text("#!/bin/sh\ndir=$(dirname \"$0\")\n" + body)
+
+    def test_exit_1_with_a_done_result_is_a_failure(self):
+        self.stub('echo \'{"outcome":"approve","findings":[]}\' > "$dir/run/result.json"\n'
+                  'echo \'{"is_error":false}\'\nexit 1\n')
+        with self.assertRaisesRegex(dl.ClaudeFailed, "exited 1"):
+            self.run_it(local=False)
+
+    def test_is_error_with_a_done_result_is_a_failure(self):
+        self.stub('echo \'{"outcome":"approve","findings":[]}\' > "$dir/run/result.json"\n'
+                  'echo \'{"type":"result","subtype":"success","is_error":true}\'\n')
+        with self.assertRaisesRegex(dl.ClaudeFailed, "with an error"):
+            self.run_it(local=False)
+
+    def test_a_result_left_by_an_earlier_run_does_not_count(self):
+        (self.tmp / "run" / "result.json").write_text('{"outcome":"approve","findings":[]}')
+        self.stub('echo \'{"is_error":false}\'\n')
+        with self.assertRaisesRegex(dl.ClaudeFailed, "no result.json"):
+            self.run_it(local=False)
 
     def test_claude_run_has_no_model_override(self):
         self.run_it(local=False)
@@ -189,6 +243,9 @@ class FakeTD:
 class FakeGH:
     def __init__(self):
         self.prs, self.opened = {}, []
+        self.pr_comments, self.labels, self.ci = [], set(), {}
+        self.head_override = None       # simulates a push to the PR after devloop pushed
+        self.git = None
 
     def default_branch(self, repo):
         return "main"
@@ -196,12 +253,25 @@ class FakeGH:
     def find_pr(self, repo, branch):
         return self.prs.get(branch)
 
-    def open_pr(self, repo, head, base, title, body):
+    def open_pr(self, repo, head, base, title, body, draft=True):
+        sha = self.head_override or (self.git.sha if self.git else "")
         pr = {"html_url": f"https://gh/pr/{head}", "number": 50, "state": "open", "base": {"ref": base},
-              "title": title, "body": body}
+              "title": title, "body": body, "draft": draft, "node_id": "PR_1", "head": {"sha": sha}}
         self.prs[head] = pr
         self.opened.append(pr)
         return pr
+
+    def set_draft(self, pr, draft):
+        pr["draft"] = draft
+
+    def comment_pr(self, repo, number, text):
+        self.pr_comments.append(text)
+
+    def label_pr(self, repo, number, label, on):
+        (self.labels.add if on else self.labels.discard)(label)
+
+    def checks(self, repo, sha):
+        return dict(self.ci)
 
     def open_prs(self, repo, base):
         return [p for p in self.prs.values() if p["state"] == "open"]
@@ -217,6 +287,11 @@ class FakeGit:
     def __init__(self, tmp):
         self.tmp, self.ran, self.porcelain = Path(tmp), [], " M src/a.ts\n"
         self.diff_names = "src/a.ts\n"
+        self.commits = 0
+
+    @property
+    def sha(self):
+        return f"{self.commits:040d}"
 
     def sync(self, repo):
         return self.tmp
@@ -250,6 +325,10 @@ class FakeGit:
             return out
         if args[0] == "diff":
             return self.diff_names
+        if args[0] == "commit":
+            self.commits += 1
+        if args[0] == "rev-parse":
+            return self.sha + "\n"
         return ""
 
 
@@ -273,6 +352,7 @@ class Base(unittest.TestCase):
         raw = {**dl.DEFAULTS, "todoist_project_id": "P", "repo": "o/r", "name": "Questward", "workdir": self.tmp}
         self.cfg = dl.Config(raw)
         self.td, self.gh, self.git, self.tg = FakeTD(), FakeGH(), FakeGit(self.tmp), FakeTG()
+        self.gh.git = self.git
         self.state = dl.State(Path(self.tmp) / "state.json")
         self.loop = dl.Devloop(self.cfg, self.td, self.gh, self.git, False, self.state, self.tg, "Questward")
         self.calls, self.replies, self.labels = [], {}, []
@@ -370,6 +450,110 @@ class Implement(Base):
         self.assertIn("(ux) app/page.tsx: no empty state", body)
         self.assertEqual(self.gh.opened[0]["base"]["ref"], "develop")
         self.assertIn(("push", "claude/task-T3"), self.git.ran)
+
+    def implement_with(self, review):
+        self.td.task("G1", "ready")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "body"}
+        self.replies["fix"] = {"outcome": "done", "commit_message": "fix: y", "notes": "fixed"}
+        self.replies["review"] = review
+        self.loop.load()
+        self.loop.implement()
+        return self.gh.prs.get("claude/task-G1")
+
+    def test_failed_prodsec_review_keeps_the_pr_a_draft_and_blocked(self):
+        def review(prompt, local):
+            if "product security engineer" in prompt:
+                raise dl.ClaudeFailed("prodsec crashed")
+            return {"outcome": "approve", "summary": "fine", "findings": []}
+        pr = self.implement_with(review)
+        self.assertIn("prodsec review (retry)", self.labels)        # one retry
+        self.assertTrue(pr["draft"])
+        self.assertIn("devloop: blocked", self.gh.labels)
+        self.assertIn("incomplete: prodsec did not finish", self.gh.pr_comments[-1])
+        self.assertIn("**(blocked)**", pr["body"])
+        self.assertNotIn("approve.", pr["body"].split("**Round 1**")[1].split("\n")[0])
+        self.assertEqual(self.state.get("verify", {}), {})
+        self.assertIn("blocked", self.tg.sent[-1])
+
+    def test_the_last_fix_is_reviewed_before_the_pr_can_be_ready(self):
+        self.cfg.raw["max_review_rounds"] = 1
+        seen = []
+
+        def review(prompt, local):
+            seen.append(self.git.sha)
+            if "QA engineer" in prompt and len(set(seen)) == 1:
+                self.git.porcelain = " M src/a.ts\n"
+                return {"outcome": "changes", "summary": "bug", "findings": [
+                    {"severity": "high", "file": "src/a.ts", "issue": "off by one"}]}
+            return {"outcome": "approve", "summary": "fine", "findings": []}
+        pr = self.implement_with(review)
+        self.assertEqual(self.modes(), ["implement", "review", "review", "fix", "review", "review"])
+        self.assertEqual(seen[-1], self.git.sha)                       # the final commit was reviewed
+        self.assertTrue(pr["draft"])
+        self.assertNotIn("not reviewed again", pr["body"])
+        self.assertEqual(self.state.get("verify", {})["todoist:G1"]["sha"], self.git.sha)
+
+    def test_findings_left_after_the_last_fix_block_the_pr(self):
+        self.cfg.raw["max_review_rounds"] = 1
+
+        def review(prompt, local):
+            if "QA engineer" in prompt:
+                self.git.porcelain = " M src/a.ts\n"
+                return {"outcome": "changes", "summary": "bug", "findings": [
+                    {"severity": "medium", "file": "src/a.ts", "issue": "still wrong"}]}
+            return {"outcome": "approve", "summary": "fine", "findings": []}
+        pr = self.implement_with(review)
+        self.assertEqual(self.modes().count("fix"), 1)
+        self.assertTrue(pr["draft"])
+        self.assertIn("changes requested", self.gh.pr_comments[-1])
+
+    def test_ci_decides_when_the_draft_becomes_ready(self):
+        ok = {"outcome": "approve", "summary": "fine", "findings": []}
+        self.cfg.raw["required_checks"] = ["lint", "test", "build"]
+        pr = self.implement_with(lambda p, l: ok)
+        self.assertTrue(pr["draft"])
+        self.assertEqual(self.td.section_of("G1"), "review")
+        self.gh.ci = {"lint": "success", "test": "pending"}
+        self.loop.load()
+        self.loop.sync_reviews()
+        self.assertTrue(pr["draft"])                                    # still waiting
+        self.gh.ci = {"lint": "success", "test": "success", "build": "success"}
+        self.loop.load()
+        self.loop.sync_reviews()
+        self.assertFalse(pr["draft"])
+        self.assertIn("Verified `" + self.git.sha, self.gh.pr_comments[-1])
+        self.assertEqual(self.state.get("verify", {}), {})
+
+    def test_failed_ci_blocks(self):
+        pr = self.implement_with(lambda p, l: {"outcome": "approve", "summary": "fine", "findings": []})
+        self.gh.ci = {"test": "failure", "lint": "success"}
+        self.loop.load()
+        self.loop.sync_reviews()
+        self.assertTrue(pr["draft"])
+        self.assertIn("CI failed", self.gh.pr_comments[-1])
+        self.assertIn("devloop: blocked", self.gh.labels)
+
+    def test_a_push_after_review_makes_it_stale(self):
+        pr = self.implement_with(lambda p, l: {"outcome": "approve", "summary": "fine", "findings": []})
+        pr["head"]["sha"] = "f" * 40
+        self.gh.ci = {"test": "success"}
+        self.loop.load()
+        self.loop.sync_reviews()
+        self.assertTrue(pr["draft"])
+        self.assertIn("stale", self.gh.pr_comments[-1])
+
+    def test_missing_ci_blocks_after_the_timeout(self):
+        pr = self.implement_with(lambda p, l: {"outcome": "approve", "summary": "fine", "findings": []})
+        self.loop.load()
+        self.loop.sync_reviews()
+        self.assertEqual(self.gh.pr_comments, [])                       # not yet
+        v = self.state.get("verify", {})
+        v["todoist:G1"]["since"] -= 61 * 60
+        self.state.put("verify", v)
+        self.loop.load()
+        self.loop.sync_reviews()
+        self.assertTrue(pr["draft"])
+        self.assertIn("never reported", self.gh.pr_comments[-1])
 
     def test_protected_change_fails_task(self):
         self.td.task("T4", "ready")
@@ -500,7 +684,7 @@ class RunnerTests(Base):
         self.state.note("failed", "Questward: task y (implement): boom")
         self.runner().run_summary()
         text = self.tg.sent[-1]
-        self.assertIn("PRs opened (1)", text)
+        self.assertIn("PRs opened as drafts (1)", text)
         self.assertIn("Waiting on you (1)", text)
         self.assertIn("Problems (1)", text)
         self.assertIn("develop preview https://develop.preview", text)

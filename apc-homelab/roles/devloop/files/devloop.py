@@ -110,6 +110,13 @@ DEFAULTS = {
     # Read-only reviewers. devops runs only when deploy or dependency files change, ux only
     # when UI files change. An empty list turns the review off.
     "review_passes": ["qe", "prodsec", "devops", "ux"],
+    # The PR opens as a draft and becomes ready for review only when the automated review approved
+    # the exact commit on the PR and the repo's own CI passed on that commit. required_checks names
+    # the check runs or commit statuses that must pass (your lint, test and build jobs). Empty means
+    # every check on the commit must pass, and there must be at least one.
+    "required_checks": [],
+    "checks_timeout_min": 60,      # still pending or missing after this: the PR is marked blocked
+    "blocked_label": "devloop: blocked",
     "triage_timeout_min": 20,
     "triage_max_turns": 40,
     # Schedule (local time in `timezone`). systemd starts each mode; build loops until build_until.
@@ -150,7 +157,8 @@ DEFAULTS = {
 
 # What one [[apps]] entry in apps.toml may set. Everything else comes from config.toml.
 APP_KEYS = {"name", "todoist_project_id", "repo", "base_branch", "trusted_uids", "extra_context",
-            "sections", "max_review_rounds", "review_passes", "sandbox_domains"}
+            "sections", "max_review_rounds", "review_passes", "sandbox_domains", "required_checks",
+            "checks_timeout_min"}
 
 
 def log(msg: str) -> None:
@@ -253,9 +261,58 @@ class GitHub:
         prs = self.rest("GET", f"/repos/{repo}/pulls?head={head}&state=all&per_page=10")
         return prs[0] if prs else None
 
-    def open_pr(self, repo: str, head: str, base: str, title: str, body: str) -> dict:
+    def open_pr(self, repo: str, head: str, base: str, title: str, body: str, draft: bool = True) -> dict:
         return self.rest("POST", f"/repos/{repo}/pulls",
-                         {"title": title, "head": head, "base": base, "body": body + FOOTER})
+                         {"title": title, "head": head, "base": base, "body": body + FOOTER, "draft": draft})
+
+    def graphql(self, query: str, variables: dict) -> dict:
+        # GitHub Enterprise serves GraphQL at /api/graphql next to /api/v3; github.com at /graphql.
+        url = self.api[:-3] + "graphql" if self.api.endswith("/v3") else self.api + "/graphql"
+        out = http_json("POST", url, {"Authorization": f"Bearer {self.token}"},
+                        {"query": query, "variables": variables})
+        if out.get("errors"):
+            raise ApiError(200, json.dumps(out["errors"])[:500])
+        return out["data"]
+
+    def set_draft(self, pr: dict, draft: bool) -> None:
+        """REST cannot change a PR's draft state; GraphQL can."""
+        if bool(pr.get("draft")) == draft:
+            return
+        name = "convertPullRequestToDraft" if draft else "markPullRequestReadyForReview"
+        self.graphql(f"mutation($id: ID!) {{ {name}(input: {{pullRequestId: $id}}) {{ clientMutationId }} }}",
+                     {"id": pr["node_id"]})
+        pr["draft"] = draft
+
+    def comment_pr(self, repo: str, number: int, text: str) -> None:
+        self.rest("POST", f"/repos/{repo}/issues/{number}/comments", {"body": text + FOOTER})
+
+    def label_pr(self, repo: str, number: int, label: str, on: bool) -> None:
+        if on:          # GitHub creates the label if the repo doesn't have it yet
+            self.rest("POST", f"/repos/{repo}/issues/{number}/labels", {"labels": [label]})
+            return
+        try:
+            self.rest("DELETE", f"/repos/{repo}/issues/{number}/labels/{urllib.parse.quote(label, safe='')}")
+        except ApiError as e:
+            if e.status != 404:
+                raise
+
+    def checks(self, repo: str, sha: str) -> dict[str, str]:
+        """name -> success | pending | failure, from check runs (Actions) and commit statuses
+        (Vercel and others) on exactly this commit."""
+        out: dict[str, str] = {}
+        runs = self.rest("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest")
+        for r in runs.get("check_runs", []):
+            if r.get("status") != "completed":
+                state = "pending"
+            elif r.get("conclusion") in ("success", "neutral", "skipped"):
+                state = "success"
+            else:       # failure, cancelled, timed_out, action_required, stale, startup_failure
+                state = "failure"
+            out[r["name"]] = worst(out.get(r["name"]), state)
+        combined = self.rest("GET", f"/repos/{repo}/commits/{sha}/status?per_page=100")
+        for st in combined.get("statuses", []):     # newest first; the newest per context counts
+            out.setdefault(st["context"], {"success": "success", "pending": "pending"}.get(st["state"], "failure"))
+        return out
 
     def open_prs(self, repo: str, base: str) -> list[dict]:
         return self.rest("GET", f"/repos/{repo}/pulls?state=open&per_page=100&base={urllib.parse.quote(base)}")
@@ -959,6 +1016,20 @@ def sandbox_settings(cfg: Config, cwd: Path, git_dir: Path, network: list[str]) 
     }}
 
 
+def claude_meta(stdout: str) -> dict:
+    """The final JSON object `claude -p --output-format json` prints, or {}."""
+    for text in (stdout, *reversed(stdout.strip().splitlines()[-1:])):
+        try:
+            out = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(out, list):       # some versions print every message; the result is last
+            out = out[-1] if out else {}
+        if isinstance(out, dict):
+            return out
+    return {}
+
+
 def usage_limit(proc: subprocess.CompletedProcess) -> str | None:
     """The message when a run failed because of a usage or rate limit, else None. Only failed
     runs are looked at, so a task that is about rate limiting can't trigger it."""
@@ -980,6 +1051,7 @@ def usage_limit(proc: subprocess.CompletedProcess) -> str | None:
 def run_claude(cfg: Config, mode: str, cwd: Path, git_dir: Path, prompt: str, run_dir: Path,
                local: bool = False, label: str = "") -> dict:
     result = run_dir / "result.json"
+    result.unlink(missing_ok=True)       # only a file this run wrote counts
     (run_dir / "prompt.txt").write_text(prompt)
     wt_rule = f"/{cwd}/**"           # absolute paths take a leading // in permission rules
     # Path-scoped allow rules for the Write tool are Edit(...) rules: Claude Code ignores Write(path)
@@ -1034,12 +1106,19 @@ def run_claude(cfg: Config, mode: str, cwd: Path, git_dir: Path, prompt: str, ru
     (run_dir / "claude.err").write_text(proc.stderr)
     who = f"ollama {label or mode}" if local else f"claude {label or mode}"
     log(f"  {who} exited {proc.returncode} after {int(time.monotonic() - started)}s")
-    if not result.is_file():
+    meta = claude_meta(proc.stdout)
+    # A result.json is not enough: the run must also have ended well. A worker that wrote "done"
+    # and then crashed, or that Claude Code reports as an error, did not finish its work.
+    if not result.is_file() or proc.returncode != 0 or meta.get("is_error"):
         limit = None if local else usage_limit(proc)
         if limit:
             raise UsageLimit(limit)
         tail = (proc.stderr or proc.stdout).strip()[-400:]
-        raise ClaudeFailed(f"no result.json (exit {proc.returncode}): {tail}")
+        if not result.is_file():
+            raise ClaudeFailed(f"no result.json (exit {proc.returncode}): {tail}")
+        raise ClaudeFailed(f"claude exited {proc.returncode}"
+                           + (f" with an error ({meta.get('subtype', '?')})" if meta.get("is_error") else "")
+                           + f", so its result.json does not count: {tail}")
     try:
         data = json.loads(result.read_text())
     except json.JSONDecodeError as e:
@@ -1256,6 +1335,52 @@ class State:
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 
+CHECK_RANK = {"failure": 0, "pending": 1, "success": 2}
+
+
+def worst(a: str | None, b: str) -> str:
+    return b if a is None else min(a, b, key=CHECK_RANK.__getitem__)
+
+
+def checks_verdict(checks: dict[str, str], required: list[str]) -> tuple[str, str]:
+    """passed | failed | pending | missing, and the names behind it. With required checks named,
+    only those decide; without, every check on the commit does and there must be at least one."""
+    deciding = {n: checks[n] for n in required if n in checks} if required else dict(checks)
+    failed = sorted(n for n, st in deciding.items() if st == "failure")
+    if failed:
+        return "failed", ", ".join(failed)
+    missing = sorted(n for n in required if n not in checks)
+    if not required and not checks:
+        return "missing", "no checks ran on this commit"
+    pending = sorted(n for n, st in deciding.items() if st == "pending")
+    if pending:
+        return "pending", ", ".join(pending)
+    if missing:
+        return "missing", ", ".join(missing)
+    return "passed", ", ".join(sorted(deciding))
+
+
+def review_verdict(rounds: list[dict], sha: str, passes: list[str]) -> tuple[bool, str]:
+    """Is the automated review a finished approval of exactly this commit, by every pass it needs?"""
+    if not passes:
+        return True, "turned off (review_passes is empty)"
+    if not rounds:
+        return False, "missing: no review ran"
+    last = rounds[-1]
+    if last.get("sha") != sha:
+        return False, (f"stale: the last review was of `{str(last.get('sha'))[:12]}`, "
+                       f"but the PR is at `{sha[:12]}`")
+    if last.get("errors") or last.get("review_error"):
+        return False, f"incomplete: {', '.join(sorted(last.get('errors', {}))) or 'every pass'} did not finish"
+    skipped = sorted(set(passes) - set(last.get("passes", [])))
+    if skipped:
+        return False, f"missing: {', '.join(skipped)} did not review this commit"
+    if last.get("outcome") != "approve":
+        open_ = [f for f in last.get("findings", []) if f.get("severity") in ("high", "medium")]
+        return False, f"changes requested: {len(open_)} medium or high finding(s) are still open"
+    return True, f"approved `{sha[:12]}` ({', '.join(last['passes'])})"
+
+
 def check_paths(paths: list[str]) -> None:
     bad = [p for p in paths if is_protected(p)]
     if bad:
@@ -1294,7 +1419,8 @@ def review_section(rounds: list[dict]) -> str:
             lines += ["", f"**Round {r['round']}** ({passes}): the review did not finish "
                           f"(`{r['review_error'][:200]}`)"]
             continue
-        lines += ["", f"**Round {r['round']}** ({passes}): {r['outcome']}."]
+        at = f" on `{r['sha'][:12]}`" if r.get("sha") else ""
+        lines += ["", f"**Round {r['round']}** ({passes}){at}: {r['outcome']}."]
         lines += [f"- {role}: {note.strip()}" for role, note in r.get("notes", {}).items()]
         lines += [f"- {role}: did not finish (`{err[:150]}`)" for role, err in r.get("errors", {}).items()]
         if r.get("findings"):
@@ -1306,6 +1432,18 @@ def review_section(rounds: list[dict]) -> str:
     if rounds[-1].get("fixed"):
         lines += ["", "The fixes from the last round were not reviewed again."]
     return "\n".join(lines)
+
+
+def verification_section(review: str, review_ok: bool, sha: str, required: list[str]) -> str:
+    checks = ", ".join(f"`{c}`" for c in required) if required else "every check on the commit"
+    return "\n".join([
+        "## Verification",
+        f"- Commit: `{sha}`",
+        f"- Automated review: {review}" + ("" if review_ok else " **(blocked)**"),
+        f"- CI: {checks} must pass on this commit.",
+        "",
+        "This PR stays a draft until both hold for this exact commit. A push after that makes the "
+        "verification stale, and the PR is marked blocked."])
 
 
 class Devloop:
@@ -1443,6 +1581,11 @@ class Devloop:
                                       f"Tell me what to do, or move it to Ready to have me implement it.")
             elif pr.get("merged_at"):
                 self.sync_merged(s, pr)
+            elif pr["state"] == "open":
+                try:
+                    self.verify(s, pr)
+                except (ApiError, OSError) as e:      # try again next cycle
+                    log(f"{s.key}: could not check #{pr['number']}: {e}")
             elif pr["state"] == "closed":
                 log(f"{s.key}: PR #{pr['number']} closed without merging -> MVP Backlog")
                 if not self.dry:
@@ -1622,42 +1765,66 @@ class Devloop:
         out = self.git.run("diff", "--name-only", f"origin/{s.base}...HEAD", cwd=wt)
         return [line.strip() for line in out.splitlines() if line.strip()]
 
+    def head(self, wt: Path) -> str:
+        return self.git.run("rev-parse", "HEAD", cwd=wt).strip()
+
     def review_and_fix(self, s: Story, wt: Path, rounds: list[dict]) -> None:
-        """Read-only reviewers, then a fix session, up to max_review_rounds. Finished rounds are
-        added to `rounds`. A failed review is reported in the PR, since the code is already
-        written. Only UsageLimit comes out of here, to be resumed later."""
-        for n in range(len(rounds) + 1, self.cfg.max_review_rounds + 1):
+        """Read-only reviewers, then a fix session, then the reviewers again, until they approve,
+        up to max_review_rounds fixes. Every fix is reviewed: the last round always looks at the
+        final commit. Each round records the commit it reviewed. A pass that fails twice leaves the
+        round incomplete, and review_verdict then keeps the PR a draft. Only UsageLimit comes out of
+        here, to be resumed later."""
+        fixes = sum(1 for r in rounds if r.get("fixed"))
+        while True:
+            head = self.head(wt)
             passes = review_passes_for(self.cfg.review_passes, self.branch_paths(wt, s))
             if not passes:
                 return
-            entry: dict = {"round": n, "passes": passes, "findings": [], "notes": {}, "errors": {}}
+            if rounds and review_verdict(rounds, head, passes)[0]:
+                return                       # resumed after this exact commit was approved
+            n = len(rounds) + 1
+            entry: dict = {"round": n, "sha": head, "passes": passes, "findings": [], "notes": {}, "errors": {}}
             for role in passes:
                 title, checklist = REVIEW_ROLES[role]
-                rd = self.run_dir(s, f"review{n}-{role}")
-                prompt = REVIEW_PROMPT.format(
-                    role=title, repo=s.repo, branch=s.branch, base=s.base, title=s.title,
-                    extra=self.cfg.extra_context, body=s.body, history=review_history(rounds),
-                    checklist=checklist, result=rd / "result.json")
-                try:
-                    rev = self.claude("review", wt, prompt, rd, local=self.use_local("review"),
-                                      label=f"{role} review" + (f" (round {n})" if n > 1 else ""))
-                except (ClaudeFailed, RuntimeError, OSError) as e:
-                    entry["errors"][role] = str(e)
-                    log(f"  review round {n} {role} failed: {e}")
-                    continue
-                entry["notes"][role] = f"{rev['outcome']}. {rev.get('summary', '').strip()}"
-                entry["findings"] += [{**f, "role": role} for f in rev.get("findings", [])]
-            if len(entry["errors"]) == len(passes):
-                entry["review_error"] = "; ".join(f"{r}: {e}" for r, e in entry["errors"].items())
-                rounds.append(entry)
-                self.stop = True
-                return
+                err = ""
+                for attempt in (1, 2):       # one retry, then the round is incomplete
+                    rd = self.run_dir(s, f"review{n}-{role}" + ("-retry" if attempt > 1 else ""))
+                    prompt = REVIEW_PROMPT.format(
+                        role=title, repo=s.repo, branch=s.branch, base=s.base, title=s.title,
+                        extra=self.cfg.extra_context, body=s.body, history=review_history(rounds),
+                        checklist=checklist, result=rd / "result.json")
+                    try:
+                        rev = self.claude("review", wt, prompt, rd, local=self.use_local("review"),
+                                          label=f"{role} review" + (f" (round {n})" if n > 1 else "")
+                                          + (" (retry)" if attempt > 1 else ""))
+                    except (ClaudeFailed, RuntimeError, OSError) as e:
+                        err = str(e)
+                        log(f"  review round {n} {role} failed: {e}")
+                        continue
+                    entry["notes"][role] = f"{rev['outcome']}. {rev.get('summary', '').strip()}"
+                    entry["findings"] += [{**f, "role": role} for f in rev.get("findings", [])]
+                    err = ""
+                    break
+                if err:
+                    entry["errors"][role] = err
+            if self.head(wt) != head:
+                raise ClaudeFailed("a read-only review changed the branch")
             blocking = [f for f in entry["findings"] if f.get("severity") in ("high", "medium")]
-            entry["outcome"] = "changes" if blocking else "approve"
+            if entry["errors"]:
+                entry["outcome"] = "incomplete"
+                if len(entry["errors"]) == len(passes):
+                    entry["review_error"] = "; ".join(f"{r}: {e}" for r, e in entry["errors"].items())
+            else:
+                entry["outcome"] = "changes" if blocking else "approve"
             log(f"  review round {n} ({', '.join(passes)}): {entry['outcome']}, "
                 f"{len(entry['findings'])} finding(s)")
-            if not blocking:
-                rounds.append(entry)
+            rounds.append(entry)
+            if entry["outcome"] != "changes":
+                if entry["outcome"] == "incomplete":
+                    self.stop = True         # Claude is failing; leave the rest of the queue for later
+                return
+            if fixes >= self.cfg.max_review_rounds:
+                log(f"  {fixes} fix round(s) used; the findings stay open and the PR stays a draft")
                 return
             fd = self.run_dir(s, f"fix{n}")
             try:
@@ -1673,12 +1840,102 @@ class Devloop:
                 log(f"  fix round {n}: {'committed' if entry['fixed'] else 'no changes'}")
             except (ClaudeFailed, RuntimeError, OSError) as e:
                 entry["fix_error"] = str(e)
-                rounds.append(entry)
                 self.stop = True
                 log(f"  fix round {n} failed: {e}")
                 self.discard_changes(wt)
                 return
-            rounds.append(entry)
+            if not entry["fixed"]:
+                return                       # nothing changed, so the findings are still open
+            fixes += 1                       # loop: the next round reviews the fix
+
+    def open_draft(self, s: Story, clone: Path, wt: Path, result: dict, msg: str,
+                   rounds: list[dict], local: bool) -> None:
+        """Push, and open the PR as a draft. It becomes ready for review in verify(), once the
+        review approved this commit and CI passed on it."""
+        sha = self.head(wt)
+        passes = review_passes_for(self.cfg.review_passes, self.branch_paths(wt, s))
+        review_ok, review = review_verdict(rounds, sha, passes)
+        self.git.push(clone, s.branch)
+        verify = verification_section(review, review_ok, sha, self.cfg.required_checks)
+        pr = self.gh.find_pr(s.repo, s.branch)
+        if pr is None or pr["state"] != "open":
+            body = (f"{result.get('pr_body', '').strip()}\n\n{review_section(rounds)}\n\n{verify}\n\n"
+                    f"Todoist: {s.url}\n\nMerging into `{s.base}` does not release it. The task moves to "
+                    f"Live Production after `{s.base}` is merged into `{s.default_branch}`.")
+            pr = self.gh.open_pr(s.repo, s.branch, s.base, (result.get("pr_title") or msg)[:120], body)
+        else:                         # a PR from an earlier try: back to draft until verified again
+            self.gh.set_draft(pr, True)
+            self.gh.comment_pr(s.repo, pr["number"], f"{review_section(rounds)}\n\n{verify}")
+        found = sum(len(r.get("findings", [])) for r in rounds)
+        self.board.move(s, "review")
+        self.state.clear(s.key)
+        self.state.note("pr", f"{self.label}: {s.title} {pr['html_url']}" + (" (local model)" if local else ""))
+        log(f"  opened draft {pr['html_url']} at {sha[:12]}; review: {review}")
+        pushed = (pr.get("head") or {}).get("sha", sha)
+        if pushed != sha:
+            self.block(s, pr, f"the PR is at `{pushed[:12]}`, not the commit devloop reviewed (`{sha[:12]}`)")
+            return
+        if not review_ok:
+            self.block(s, pr, f"the automated review is {review}")
+            return
+        verifying = self.state.get("verify", {})
+        verifying[s.key] = {"pr": pr["number"], "sha": sha, "since": time.time()}
+        self.state.put("verify", verifying)
+        self.td.comment(s.task_id, f"Opened {pr['html_url']} into `{s.base}` as a draft. Automated review: "
+                                   f"{len(rounds)} round(s), {found} finding(s), {review}. It becomes ready "
+                                   f"for your review when CI passes on `{sha[:12]}`.")
+
+    def block(self, s: Story, pr: dict, reason: str) -> None:
+        """Keep the PR a draft, label it, and say why, on the PR, the task and Telegram."""
+        verifying = self.state.get("verify", {})
+        verifying.pop(s.key, None)
+        self.state.put("verify", verifying)
+        log(f"  #{pr['number']} blocked: {reason}")
+        text = (f"Blocked: {reason}.\n\nThis PR stays a draft. Fix the cause and push, then mark it ready "
+                f"yourself, or move the task to Ready to have devloop implement it again.")
+        try:
+            self.gh.set_draft(pr, True)
+            self.gh.label_pr(s.repo, pr["number"], self.cfg.blocked_label, True)
+            self.gh.comment_pr(s.repo, pr["number"], text)
+        except (ApiError, OSError) as e:      # still tell you on Todoist and Telegram
+            log(f"  could not mark #{pr['number']} blocked on GitHub: {e}")
+        self.td.comment(s.task_id, f"{pr['html_url']} is blocked: {reason}. It stays a draft.")
+        self.state.note("blocked", f"{self.label}: {s.title} {pr['html_url']}: {reason[:200]}")
+        self.notify(f"[{self.label}] {s.title}\nPR blocked: {reason[:300]}\n{pr['html_url']}")
+
+    def verify(self, s: Story, pr: dict) -> None:
+        """A draft devloop opened: ready for review once CI passed on the commit it reviewed."""
+        v = self.state.get("verify", {}).get(s.key)
+        if not v or v["pr"] != pr["number"]:
+            return
+        head = pr["head"]["sha"]
+        if head != v["sha"]:
+            log(f"{s.key}: #{pr['number']} moved from {v['sha'][:12]} to {head[:12]}")
+            if not self.dry:
+                self.block(s, pr, f"stale: commits were pushed after devloop reviewed `{v['sha'][:12]}`; "
+                                  f"`{head[:12]}` was not reviewed or verified")
+            return
+        state, names = checks_verdict(self.gh.checks(s.repo, head), self.cfg.required_checks)
+        waited = (time.time() - v["since"]) / 60
+        log(f"{s.key}: #{pr['number']} checks on {head[:12]}: {state} {names}".rstrip())
+        if self.dry:
+            return
+        if state == "passed":
+            verifying = self.state.get("verify", {})
+            verifying.pop(s.key, None)
+            self.state.put("verify", verifying)
+            self.gh.label_pr(s.repo, pr["number"], self.cfg.blocked_label, False)
+            self.gh.set_draft(pr, False)
+            self.gh.comment_pr(s.repo, pr["number"], f"Verified `{head}`: the automated review approved "
+                                                     f"it and CI passed ({names}). Ready for your review.")
+            self.td.comment(s.task_id, f"{pr['html_url']} is ready for your review: CI passed on `{head[:12]}`.")
+            self.state.note("verified", f"{self.label}: {s.title} {pr['html_url']}")
+            self.notify(f"[{self.label}] {s.title}\nReady for your review: CI passed.\n{pr['html_url']}")
+        elif state == "failed":
+            self.block(s, pr, f"CI failed on `{head[:12]}`: {names}")
+        elif waited >= self.cfg.checks_timeout_min:
+            what = "still running" if state == "pending" else "never reported"
+            self.block(s, pr, f"CI {what} after {int(waited)} minutes on `{head[:12]}`: {names}")
 
     def pause(self, s: Story, spec: str, clone: Path | None, wt: Path | None,
               result: dict | None, rounds: list[dict]) -> None:
@@ -1738,21 +1995,7 @@ class Devloop:
                 result = done
             msg = (result.get("commit_message") or s.title)
             self.review_and_fix(s, wt, rounds)
-            self.git.push(clone, s.branch)
-            pr = self.gh.find_pr(s.repo, s.branch)
-            if pr is None or pr["state"] != "open":
-                body = (f"{result.get('pr_body', '').strip()}\n\n{review_section(rounds)}\n\n"
-                        f"Todoist: {s.url}\n\nMerging into `{s.base}` does not release it. The task moves to "
-                        f"Live Production after `{s.base}` is merged into `{s.default_branch}`.")
-                pr = self.gh.open_pr(s.repo, s.branch, s.base, (result.get("pr_title") or msg)[:120], body)
-            found = sum(len(r.get("findings", [])) for r in rounds)
-            self.td.comment(s.task_id, f"Opened {pr['html_url']} into `{s.base}`. Automated review: "
-                                       f"{len(rounds)} round(s), {found} finding(s).")
-            self.board.move(s, "review")
-            self.state.clear(s.key)
-            self.state.note("pr", f"{self.label}: {s.title} {pr['html_url']}"
-                                  + (" (local model)" if local else ""))
-            log(f"  opened {pr['html_url']}")
+            self.open_draft(s, clone, wt, result, msg, rounds, local)
         except UsageLimit as e:
             log(f"  usage limit, resuming next run: {e}")
             self.pause(s, spec, clone, wt, result, rounds)
@@ -1778,7 +2021,8 @@ class Devloop:
         out = []
         prs = self.gh.open_prs(self.cfg.repo, self.cfg.base_branch)
         for pr in prs[:10]:
-            out.append(f"{self.label}: {pr.get('title', '')} {pr['html_url']}")
+            draft = " (draft: not verified yet, or blocked)" if pr.get("draft") else ""
+            out.append(f"{self.label}: {pr.get('title', '')}{draft} {pr['html_url']}")
         url = self.gh.preview_url(self.cfg.repo, self.cfg.base_branch)
         if url:
             out.append(f"{self.label}: {self.cfg.base_branch} preview {url}")
@@ -1863,8 +2107,8 @@ class Runner:
             self.state.put("tg_offset", offset)
 
     def cycle(self, triage: bool, refine: str, implement: bool) -> bool:
-        """refine: "all" (every Backlog task), "answered" (only ones you answered) or "" (none)."""
-        """One pass over every app. Returns True when Claude failed and the rest should wait."""
+        """One pass over every app. Returns True when Claude failed and the rest should wait.
+        refine: "all" (every Backlog task), "answered" (only ones you answered) or "" (none)."""
         for loop in self.loops():
             log(f"== {loop.label}")
             try:
@@ -1969,7 +2213,9 @@ class Runner:
                 boards.append(f"{loop.label}: could not read the board ({getattr(e, 'code', e)})")
         section("Released", by_kind.get("released", []))
         section("Merged into develop", by_kind.get("merged", []))
-        section("PRs opened", by_kind.get("pr", []))
+        section("PRs opened as drafts", by_kind.get("pr", []))
+        section("Verified, ready for your review", by_kind.get("verified", []))
+        section("Blocked PRs", by_kind.get("blocked", []))
         section("Fix tasks from your feedback", by_kind.get("feedback_task", []))
         section("Waiting on you", waiting)
         section("To review and test", to_test)
