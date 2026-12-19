@@ -1,0 +1,94 @@
+name: CI
+
+# Deterministic checks: no AI, no secrets, same result on every run of the same commit.
+# Runs on every PR and on pushes to main. "Checks passed" at the bottom is the single check
+# to require in branch protection on main.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python (compile, devloop unit tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Compile every Python file
+        run: git ls-files -z '*.py' | xargs -0 python3 -m py_compile
+
+      - name: devloop unit tests
+        # Needs git with SHA-256 support (2.29+) for the object-format test.
+        run: python3 -m unittest discover -v -s apc-homelab/roles/devloop/tests
+
+  ansible:
+    name: Ansible (syntax, YAML, JSON)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apc-homelab
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install ansible-core
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet 'ansible-core>=2.17,<2.22' pyyaml
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install collections
+        run: ansible-galaxy collection install -r requirements.yml
+
+      - name: Playbook syntax
+        # inventory.ini is git-ignored; the example has the same group.
+        run: ansible-playbook -i inventory.example.ini site.yml --syntax-check
+
+      - name: YAML and JSON parse
+        working-directory: .
+        run: |
+          python3 - <<'EOF'
+          import json, subprocess, sys, yaml
+          files = subprocess.run(["git", "ls-files", "*.yml", "*.yaml", "*.json"],
+                                 capture_output=True, text=True, check=True).stdout.split()
+          bad = 0
+          for f in files:
+              try:
+                  with open(f) as fh:
+                      (json.load if f.endswith(".json") else lambda h: list(yaml.safe_load_all(h)))(fh)
+              except Exception as e:
+                  print(f"::error file={f}::{e}")
+                  bad += 1
+          print(f"{len(files) - bad}/{len(files)} files parse")
+          sys.exit(1 if bad else 0)
+          EOF
+
+  # Single status check to require in branch protection. Fails if any job above failed or was cancelled.
+  checks-passed:
+    name: Checks passed
+    needs: [python, ansible]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "a required job ended in: $r"; exit 1; }
+          done

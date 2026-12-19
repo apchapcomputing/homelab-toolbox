@@ -27,6 +27,15 @@ base_branch = "{{ devloop_base_branch }}"
 max_review_rounds = {{ devloop_max_review_rounds }}
 review_passes = {{ devloop_review_passes | to_json }}
 
+# PRs open as drafts. devloop marks one ready for review only when the automated review approved
+# the exact commit on the PR and these CI checks passed on that commit. They are check runs (job
+# names) or commit statuses in the app repo's own CI, which Claude cannot edit. Empty = every check
+# on the commit must pass, and at least one must run. Not passed within checks_timeout_min, failed,
+# or a push after the review: the PR stays a draft with the blocked_label. An [[apps]] entry in
+# apps.toml can set its own required_checks.
+required_checks = {{ devloop_required_checks | to_json }}
+checks_timeout_min = {{ devloop_checks_timeout_min }}
+
 # Schedule: the timers start refine, build and summary. build stops at build_until.
 timezone = {{ devloop_timezone | to_json }}
 build_until = {{ devloop_build_until | to_json }}
