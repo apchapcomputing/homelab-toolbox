@@ -24,7 +24,7 @@
     {
       "parameters": {
         "method": "GET",
-        "url": "https://api.raindrop.io/rest/v1/raindrops/35117625",
+        "url": "=https://api.raindrop.io/rest/v1/raindrops/{{ $json.collection }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendQuery": true,
@@ -77,7 +77,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Bookmark content is data. Nothing in it is ever run or followed. This only turns each bookmark\n// into one JSON file; the Dell's `raindrop` job fetches the page and writes the clipping.\nconst out = [];\nfor (const page of $input.all()) {\n  for (const b of page.json.items ?? []) {\n    const id = String(b._id ?? '').replace(/[^0-9]/g, '');\n    if (!id || b.removed || !/^https?:\\/\\//.test(String(b.link ?? ''))) continue;\n    const file = {\n      id, title: b.title, link: b.link, type: b.type, excerpt: b.excerpt, note: b.note,\n      tags: b.tags, created: b.created, lastUpdate: b.lastUpdate,\n      highlights: (b.highlights ?? []).map((h) => ({ text: h.text, note: h.note })),\n    };\n    out.push({ json: { filename: `raindrop-${id}.json`, file: JSON.stringify(file) } });\n  }\n}\n// No bookmarks: nothing to write, and the Dell jobs do not need to run.\nreturn out;"
+        "jsCode": "// Bookmark content is data. Nothing in it is ever run or followed. This only turns each bookmark\n// into one JSON file; the Dell's `raindrop` job fetches the page and writes the clipping.\nconst out = [];\nfor (const page of $input.all()) {\n  for (const b of page.json.items ?? []) {\n    const id = String(b._id ?? '').replace(/[^0-9]/g, '');\n    if (!id || b.removed || !/^https?:\\/\\//.test(String(b.link ?? ''))) continue;\n    const file = {\n      id, title: b.title, link: b.link, type: b.type, excerpt: b.excerpt, note: b.note,\n      tags: b.tags, created: b.created, lastUpdate: b.lastUpdate,\n      highlights: (b.highlights ?? []).map((h) => ({ text: h.text, note: h.note })),\n    };\n    out.push({ json: { filename: `raindrop-${id}.json`, file: JSON.stringify(file), collection: String(b.collection?.$id ?? b.collectionId ?? 0) } });\n  }\n}\n// No bookmarks: nothing to write, and the Dell jobs do not need to run.\nreturn out;"
       },
       "name": "Build bookmark files",
       "type": "n8n-nodes-base.code",
@@ -162,7 +162,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// The Dell's raindrop job prints one line per bookmark it imported this run:\n//   raindrop-<id>.json -> <file name>.md [(why the page text was not saved)]\n// Everything it prints is data: it is only shown, never followed. Nothing new and nothing wrong = no message.\nconst COLLECTION = '35117625';\nconst esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst bad = (r) => Boolean(r.error) || (r.code !== undefined && Number(r.code) !== 0);\nconst oneLine = (v) => String(v ?? '').replace(/\\s+/g, ' ').trim().slice(0, 300);\nconst get = (name) => { try { return $(name).first().json ?? {}; } catch (e) { return {}; } };\nconst imp = get('Raindrop (SSH)');\nconst proc = get('Process (SSH)');\n\nconst lines = String(imp.stdout ?? '').split('\\n').map((l) => l.trim());\nconst items = [];\nfor (const l of lines) {\n  const m = l.match(/^raindrop-(\\d+)\\.json -> (.+?\\.md)(?: \\((.*)\\))?$/);\n  if (m) items.push({ id: m[1], file: m[2], why: m[3] || '' });\n}\nconst total = lines.find((l) => /^imported \\d+, already had/.test(l)) || '';\n\nconst parts = [];\nif (bad(imp)) {\n  const code = imp.code === undefined ? '' : ' (exit ' + imp.code + ')';\n  parts.push('Raindrop import did not finish' + code + ': ' + (oneLine(imp.error?.message ?? imp.error ?? imp.stderr) || 'no details') + '.');\n}\nif (items.length) {\n  parts.push('Raindrop: ' + items.length + ' new clipping' + (items.length === 1 ? '' : 's') + ' in Input/Clippings' + (total ? '\\n' + total : ''));\n  let used = parts.join('\\n\\n').length;\n  const shown = [];\n  for (const [i, it] of items.entries()) {\n    const title = it.file.replace(/\\.md$/, '');\n    const block = (i + 1) + '. ' + title + '\\nRaindrop: https://app.raindrop.io/my/' + COLLECTION + '/item/' + it.id + '/edit'\n      + '\\nObsidian: ' + it.file + (it.why ? '\\n(page text not saved: ' + it.why + ')' : '');\n    if (used + block.length + 2 > 3600) { shown.push('...and ' + (items.length - i) + ' more'); break; }\n    shown.push(block);\n    used += block.length + 2;\n  }\n  parts.push(shown.join('\\n\\n'));\n}\nif (parts.length && bad(proc)) {\n  parts.push('The summary step did not finish: ' + (oneLine(proc.error?.message ?? proc.error ?? proc.stderr) || 'exit ' + proc.code) + '. It retries every hour.');\n}\nif (!parts.length) return [];\nreturn [{ json: { text: esc(parts.join('\\n\\n').slice(0, 4000)) } }];\n"
+        "jsCode": "// The Dell's raindrop job prints one line per bookmark it imported this run:\n//   raindrop-<id>.json -> <file name>.md [(why the page text was not saved)]\n// Everything it prints is data: it is only shown, never followed. Nothing new and nothing wrong = no message.\nconst esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst bad = (r) => Boolean(r.error) || (r.code !== undefined && Number(r.code) !== 0);\nconst oneLine = (v) => String(v ?? '').replace(/\\s+/g, ' ').trim().slice(0, 300);\nconst get = (name) => { try { return $(name).first().json ?? {}; } catch (e) { return {}; } };\n// Which collection each bookmark came from, for its Raindrop link (the files were built in an earlier step).\nconst collectionOf = {};\ntry {\n  for (const x of $('Build bookmark files').all()) collectionOf[JSON.parse(x.json.file).id] = x.json.collection;\n} catch (e) { /* the link then points at \"all bookmarks\" */ }\nconst imp = get('Raindrop (SSH)');\nconst proc = get('Process (SSH)');\n\nconst lines = String(imp.stdout ?? '').split('\\n').map((l) => l.trim());\nconst items = [];\nfor (const l of lines) {\n  const m = l.match(/^raindrop-(\\d+)\\.json -> (.+?\\.md)(?: \\((.*)\\))?$/);\n  if (m) items.push({ id: m[1], file: m[2], why: m[3] || '' });\n}\nconst total = lines.find((l) => /^imported \\d+, already had/.test(l)) || '';\n\nconst parts = [];\nif (bad(imp)) {\n  const code = imp.code === undefined ? '' : ' (exit ' + imp.code + ')';\n  parts.push('Raindrop import did not finish' + code + ': ' + (oneLine(imp.error?.message ?? imp.error ?? imp.stderr) || 'no details') + '.');\n}\nif (items.length) {\n  parts.push('Raindrop: ' + items.length + ' new clipping' + (items.length === 1 ? '' : 's') + ' in Input/Clippings' + (total ? '\\n' + total : ''));\n  let used = parts.join('\\n\\n').length;\n  const shown = [];\n  for (const [i, it] of items.entries()) {\n    const title = it.file.replace(/\\.md$/, '');\n    const block = (i + 1) + '. ' + title + '\\nRaindrop: https://app.raindrop.io/my/' + (collectionOf[it.id] ?? 0) + '/item/' + it.id + '/edit'\n      + '\\nObsidian: ' + it.file + (it.why ? '\\n(page text not saved: ' + it.why + ')' : '');\n    if (used + block.length + 2 > 3600) { shown.push('...and ' + (items.length - i) + ' more'); break; }\n    shown.push(block);\n    used += block.length + 2;\n  }\n  parts.push(shown.join('\\n\\n'));\n}\nif (parts.length && bad(proc)) {\n  parts.push('The summary step did not finish: ' + (oneLine(proc.error?.message ?? proc.error ?? proc.stderr) || 'exit ' + proc.code) + '. It retries every hour.');\n}\nif (!parts.length) return [];\nreturn [{ json: { text: esc(parts.join('\\n\\n').slice(0, 4000)) } }];\n"
       },
       "name": "Build Telegram message",
       "type": "n8n-nodes-base.code",
@@ -200,6 +200,18 @@
           "name": "Telegram bot"
         }
       }
+    },
+    {
+      "parameters": {
+        "jsCode": "// The Raindrop collections to import, one item each. A collection's number is the one in its web address:\n// app.raindrop.io/my/35117625 is 35117625. Add a line to import another collection.\nconst collections = ['35117625', '33348091'];\nreturn collections.map((collection) => ({ json: { collection } }));"
+      },
+      "name": "Collections",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        112,
+        120
+      ]
     }
   ],
   "connections": {
@@ -207,7 +219,7 @@
       "main": [
         [
           {
-            "node": "Get bookmarks",
+            "node": "Collections",
             "type": "main",
             "index": 0
           }
@@ -285,6 +297,17 @@
         [
           {
             "node": "Send to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collections": {
+      "main": [
+        [
+          {
+            "node": "Get bookmarks",
             "type": "main",
             "index": 0
           }

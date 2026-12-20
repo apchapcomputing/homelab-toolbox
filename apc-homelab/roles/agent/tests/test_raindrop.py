@@ -462,6 +462,10 @@ class WorkflowFileTest(unittest.TestCase):
         flow = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(flow["connections"]["Process (SSH)"]["main"][0][0]["node"], "Build Telegram message")
         self.assertEqual(flow["connections"]["Build Telegram message"]["main"][0][0]["node"], "Send to Telegram")
+        self.assertEqual(flow["connections"]["Collections"]["main"][0][0]["node"], "Get bookmarks")
+        code = [n for n in flow["nodes"] if n["name"] == "Collections"][0]["parameters"]["jsCode"]
+        self.assertIn("'35117625'", code)
+        self.assertIn("'33348091'", code)
         telegram = [n for n in flow["nodes"] if n["name"] == "Send to Telegram"][0]
         self.assertEqual(telegram["parameters"]["chatId"], "REPLACE_WITH_YOUR_TELEGRAM_CHAT_ID")
 
