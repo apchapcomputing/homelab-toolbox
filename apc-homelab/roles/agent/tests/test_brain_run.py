@@ -289,7 +289,7 @@ class NewslettersJobTest(unittest.TestCase):
         r = self.call("cd / ; newsletters")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sorted(p.name for p in self.inbox.iterdir()), ["Hello.md"])
-        self.assertTrue((self.input / "Newsletters" / "What I care about.md").exists())
+        self.assertTrue((self.input / "Newsletters").is_dir())
 
     def test_takes_no_argument(self):
         self.assertEqual(self.call("newsletters now").returncode, 2)

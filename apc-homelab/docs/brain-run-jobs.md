@@ -13,7 +13,7 @@ The dispatcher runs `/usr/local/bin/brain-run.d/<job>` and nothing else. That fo
 |---|---|---|
 | `process` | Moves notes from `/srv/inputs` into `make/Input/Clippings`, then runs Claude Code on clippings with an empty summary. Also run hourly by `brain-run.timer`. | Clippings, through Claude (policy in `/etc/brain/claude-headless.json`) |
 | `vault-review` | Weekly review of the `make` vault, below. | Nothing in the vault (read-only; it remembers past picks in `~/.cache`) |
-| `newsletters` | Handles emails n8n saved from Gmail, see "Newsletters" below. | Appends to the notes in `make/Input/Newsletters/`; creates `What I care about.md` there once; clippings in the inbox |
+| `newsletters` | Handles emails n8n saved from Gmail, see "Newsletters" below. | Appends to the notes in `make/Input/Newsletters/`; clippings in the inbox |
 
 ## Vault review
 
@@ -61,7 +61,7 @@ The tests (`python3 -m unittest discover -s apc-homelab/roles/agent/tests`) use 
 - Whether `claude -p --tools ""` with `--restricted` accepts an empty tool list. If it does not, you get the keyword-match fallback, not a failure.
 - Whether `agent` may read and delete the `mail-*.txt` files n8n writes into `/srv/inputs` (it already moves `.md` files out of there, so it should).
 - Whether Obsidian Sync picks up what the job appends to the notes in `Input/Newsletters/` as it does for `process` edits.
-- Whether Claude's ideas fit you. The first runs show how well "What I care about" is written.
+- Whether Claude's ideas fit you. The first runs show how well each note's `looks for:` line and links are written.
 - Whether SELinux lets the agent run scripts from `/usr/local/bin/brain-run.d` (it should: the folder gets the same label as `brain-run`).
 
 ## Newsletters
@@ -70,7 +70,7 @@ Label an email "Input Ingestion" in Gmail and the n8n workflow "Gmail label to i
 
 1. n8n fetches the full email (up to 20 per run, read or unread), writes it to the inbox as `mail-<id>.txt` and removes the label. The file is the queue: if anything later fails, it stays there and the next run retries it.
 2. n8n runs `brain-run newsletters`. For each file the job looks at the sender:
-   - **A note in `Input/Newsletters/` has that sender:** Claude (no tools) reads the email and keeps the ideas that fit "What I care about" (usually 1 to 3, never more than 5). They are appended to that same note inside a `> [!danger] Generated` callout, with a link back to the email. The same email is never added twice. If nothing fits, nothing is written.
+   - **A note in `Input/Newsletters/` has that sender:** Claude (no tools) reads the email and keeps the ideas that fit what that note looks for and the notes it links to (usually 1 to 3, never more than 5). They are appended to that same note inside a `> [!danger] Generated` callout, with a link back to the email. The same email is never added twice. If nothing fits, nothing is written.
    - **No note:** the email becomes a clipping in the inbox, as before.
 3. n8n runs `process`, which files the clippings.
 
@@ -83,14 +83,14 @@ In Obsidian, make a note in `Input/Newsletters/`. Its name is the newsletter's n
 ```
 notifications@mail.ideabrowser.com
 looks for: Business ideas I could build, and what makes them timely
+[[Core Interests]]
 ```
 
 - The first line is an address, or a whole domain such as `@example.com` (an exact address wins over a domain). A note can instead start with frontmatter that has a `newsletter:`, `sender:` or `from:` property.
-- `looks for:` is optional. It tells Claude what to pick out of that newsletter.
+- `looks for:` is optional. It says what you want from that newsletter, so each one can have its own purpose: for example business ideas to start from Ideabrowser, or UI/UX notes for your own designs from Built for Mars. Without it Claude keeps "practical notes, tips and ideas worth collecting".
 - Each sender can have only one note. Notes with no sender on the first line, notes in subfolders, hidden files and symlinks are ignored, and the reason is logged.
 - Then label that newsletter's emails "Input Ingestion" in Gmail (a Gmail filter on the sender does it automatically).
-
-`Input/Newsletters/What I care about.md` holds a few lines about your projects and interests. The job creates it the first time it runs and never overwrites it. Claude gets that text for every newsletter. While it is empty, Claude just keeps the strongest ideas.
+- To tell Claude what you care about, link notes that already describe you, such as `[[Core Interests]]` or `[[Folder/Note]]`, anywhere above the first `## ` heading of that newsletter's note. The job reads each linked note (up to 5, cut to 6000 characters each, frontmatter dropped, and it does not follow links inside them) and passes it on. Links in the job's own entries below are ignored. A bare name has to match one note in the vault; use the path if two notes share a name. Claude is told that these notes may list topics you are *not* interested in, and not to keep ideas that are mainly about them. A note with no links is judged on its `looks for:` line alone. There is no shared interests note: each newsletter links what it needs.
 
 The job only appends to the notes in that one folder, and never rewrites what is already in them. Claude never chooses a path: it only returns titles and reasons.
 
