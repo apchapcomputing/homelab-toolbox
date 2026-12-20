@@ -68,7 +68,7 @@ The tests (`python3 -m unittest discover -s apc-homelab/roles/agent/tests`) use 
 
 Label an email "Input Ingestion" in Gmail and the n8n workflow "Gmail label to inbox" (`n8n-workflows/gmail-label-to-inbox.json`, every 8 hours) picks it up:
 
-1. n8n fetches the full email (up to 20 per run, read or unread), writes it to the inbox as `mail-<id>.txt` and removes the label. The file is the queue: if anything later fails, it stays there and the next run retries it.
+1. n8n fetches the full email (up to 20 per run, read or unread), writes it to the inbox as `mail-<id>.txt`, then moves the email's Gmail thread to Trash (only after the file was written; Gmail keeps trashed mail for 30 days, so you can still get it back). The label is not removed. The file is the queue: if anything later fails, it stays there and the next run retries it, so the email is not fetched again.
 2. n8n runs `brain-run newsletters`. For each file the job looks at the sender:
    - **A note in `Input/Newsletters/` has that sender:** Claude (no tools) reads the email and keeps the ideas that fit what that note looks for and what you care about (usually 1 to 3, never more than 5). They are appended to that same note inside a `> [!danger] Generated` callout, with a link back to the email. The same email is never added twice. If nothing fits, nothing is written.
    - **No note:** the email becomes a clipping in the inbox, as before.
@@ -88,7 +88,7 @@ looks for: Business ideas I could build, and what makes them timely
 - The first line is an address, or a whole domain such as `@example.com` (an exact address wins over a domain). A note can instead start with frontmatter that has a `newsletter:`, `sender:` or `from:` property.
 - `looks for:` is optional. It says what you want from that newsletter, so each one can have its own purpose: for example business ideas to start from Ideabrowser, or UI/UX notes for your own designs from Built for Mars. Without it Claude keeps "practical notes, tips and ideas worth collecting".
 - Each sender can have only one note. Notes with no sender on the first line, notes in subfolders, hidden files and symlinks are ignored, and the reason is logged.
-- Then label that newsletter's emails "Input Ingestion" in Gmail (a Gmail filter on the sender does it automatically).
+- Then label that newsletter's emails "Input Ingestion" in Gmail (a Gmail filter on the sender does it automatically). The workflow trashes every labelled email once it is saved, so label only mail you do not need to keep in Gmail.
 - **What you care about** is one line in the n8n workflow, not in the notes: open the node "Build mail files" in "Gmail label to inbox" and edit `INTERESTS` at the top. n8n writes it into every mail file as an `Interests:` line (cut to 4000 characters), and Claude gets it with every newsletter. Include what you are *not* interested in: Claude is told not to keep ideas that are mainly about those. The repo copy `n8n-workflows/gmail-label-to-inbox.json` holds the same text; keep the two in step.
 - Optional, per newsletter: a note can also link notes that describe you, such as `[[Design Notes]]`, anywhere above its first `## ` heading. The job reads each linked note (up to 5, cut to 6000 characters each, frontmatter dropped, and it does not follow links inside them) and adds it to the shared line for that newsletter only. Links in the job's own entries are ignored. A bare name has to match one note in the vault; use the path if two notes share a name.
 
