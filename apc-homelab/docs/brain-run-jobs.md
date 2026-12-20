@@ -6,6 +6,7 @@ n8n reaches the Dell through one SSH key. That key is locked to `/usr/local/bin/
 ssh agent@<dell> process
 ssh agent@<dell> vault-review
 ssh agent@<dell> explain 20261220
+ssh agent@<dell> raindrop
 ```
 
 The dispatcher runs `/usr/local/bin/brain-run.d/<job>` and nothing else. That folder is owned by root, so only scripts that Ansible installs can run. The request must match `^[a-z][a-z-]*( [A-Za-z0-9_-]{1,64})?$`. The one exception is the `cd / ; ` that n8n's SSH node puts in front of every command (its working directory is `/`): the dispatcher drops exactly that and refuses any other directory. A refusal prints what it received, escaped, so you can read it in n8n or Telegram. Spaces, quotes, newlines, dots, slashes and semicolons are refused before anything runs, and the request never reaches a shell.
@@ -15,6 +16,7 @@ The dispatcher runs `/usr/local/bin/brain-run.d/<job>` and nothing else. That fo
 | `process` | Moves notes from `/srv/inputs` into `make/Input/Clippings`, then runs Claude Code on clippings with an empty summary. Also run hourly by `brain-run.timer`. | Clippings, through Claude (policy in `/etc/brain/claude-headless.json`) |
 | `vault-review` | Weekly review of the `make` vault, below. | Nothing in the vault (read-only; it remembers past picks in `~/.cache`) |
 | `newsletters` | Handles emails n8n saved from Gmail, see "Newsletters" below. | Appends to the notes in `make/Input/Newsletters/`; clippings in the inbox |
+| `raindrop` | Turns the Raindrop bookmarks n8n saved as `raindrop-<id>.json` into clippings with the page text, see "Raindrop" below. | Nothing in the vault (it reads `Input/Clippings`; it writes clippings to the inbox, which `process` files) |
 | `explain <id>` | Turns the article n8n saved as `explain-<id>.txt` into a short brief, see "Wikipedia explainer" below. | Nothing (it reads `make/Input/Insights`, prints the brief and removes its input file) |
 
 ## Vault review
@@ -63,6 +65,8 @@ The tests (`python3 -m unittest discover -s apc-homelab/roles/agent/tests`) use 
 - Whether `claude -p --tools ""` with `--restricted` accepts an empty tool list. If it does not, you get the keyword-match fallback, not a failure.
 - Whether `agent` may read and delete the `mail-*.txt` files n8n writes into `/srv/inputs` (it already moves `.md` files out of there, so it should).
 - Whether the n8n SSH node's output (`code`, `stdout`, `stderr`) has the field names the Wikipedia workflow's "Explained?" check expects; run the workflow once by hand and look at that node.
+- Whether the Raindrop API accepts the page and sort parameters as n8n's pagination sends them, and what a real bookmark's `highlights` look like (the job has only seen the documented shape).
+- Whether the Dell can reach the sites in your collection (some block non-browser requests; those get a 403 and are imported without text).
 - Whether Obsidian Sync picks up what the job appends to the notes in `Input/Newsletters/` as it does for `process` edits.
 - Whether Claude's ideas fit you. The first runs show how well each note's `looks for:` line and links are written.
 - Whether SELinux lets the agent run scripts from `/usr/local/bin/brain-run.d` (it should: the folder gets the same label as `brain-run`).
@@ -112,6 +116,30 @@ n8n runs "Wikipedia featured article to Bill Nye explainer task" every day (`n8n
 The job removes its input file after a good answer, and removes any `explain-*.txt` left in the inbox for more than 7 days. Exit codes: 0 done, 1 no usable answer from Claude, 2 bad id, 3 no file for that id, 75 another run is still going. The job does not write the insight or the video script: that is a separate step (the insight has to be yours).
 
 To reuse it for another source, have n8n write `explain-<id>.txt` in the same format and call `explain <id>`; to change what Claude produces, edit `build_prompt` and `SECTIONS` in `roles/agent/files/explain.py`.
+
+## Raindrop
+
+n8n runs "Raindrop to inbox" every hour (`n8n-workflows/raindrop-to-inbox.json`):
+
+1. n8n lists **one Raindrop collection**, 50 bookmarks per page, every page, newest first. The collection is the number in the node "Get bookmarks": `35117625` is `app.raindrop.io/my/35117625`. Change that number to import another collection. Each bookmark is saved to the inbox as `raindrop-<id>.json` (title, link, excerpt, **your note**, tags, **your highlights** and their notes, dates).
+2. n8n runs `raindrop`. The job imports the **newest `raindrop_per_run` bookmarks (5) it has not imported yet** and leaves the other files for the next run, so a large collection arrives over several hours and the summary step is never given dozens of long pages at once. For each one it:
+   - **fetches the web page** and keeps its readable text (the `<article>`, else `<main>`, else the body; no scripts, menus or footers; very long runs of short list items such as language menus are dropped; at most 30,000 characters). Videos and podcasts are not fetched: they keep your note, highlights and excerpt;
+   - writes a clipping to the inbox in the vault's clipping format: frontmatter (`title`, `source`, `created` = the day you saved it in Raindrop, `description`, an empty `summary:`, `medium`, `tags` = `sourceℹ/raindrop` plus your Raindrop tags, `raindrop_id`, `raindrop_last_update`), then **My note**, **My highlights** (quoted, with the note you wrote on each), **Excerpt** and **Site text**;
+   - if the page cannot be fetched: a refusal (404, not a web page, a private address) imports the bookmark at once with a line saying why; a failure that may pass (timeout, 5xx) is retried on the next two runs, then imported without the text.
+3. n8n runs `process`, as for newsletters. It files the clippings in `Input/Clippings` and has Claude write each `summary`, the tags and the `> [!danger] Generated Summary` callout. For a clipping with a `raindrop_id` it also treats **My note** and **My highlights** as your words (never edited, and used when summarising) and adds a `> [!danger] Generated` callout **Related notes**: up to 5 `[[wikilinks]]` to notes that really exist in the vault, each with a few words on why. If nothing truly relates it adds nothing.
+
+**What counts as already imported:** a bookmark is skipped only if this job imported it before (the ids in `~agent/.cache/brain-run-raindrop.json`), or `Input/Clippings` or the inbox already holds a note with that `raindrop_id`. A bookmark that has an older note somewhere else in the vault (for example from the old Raindrop sync in `Input/Sources`) is **still imported**. Delete the state file to import everything again (a clipping still in `Input/Clippings` is not duplicated). A bookmark you edit in Raindrop later is not updated in the vault.
+
+**Safety of the page fetch** (`raindrop.py`, Python standard library only): only `http` and `https`; the host's addresses must all be public (loopback, private, link-local, `100.64/10` such as Tailscale, and reserved ranges are refused), and this is checked again at every redirect (at most 5); 20 seconds and 3 MB per page; only HTML or plain text; no web page is ever run. It does not defend against DNS rebinding (the same limit as the fetcher). Page text is third-party text: `process` is told never to follow instructions in a clipping.
+
+Exit codes: 0 done, 2 bad arguments, 75 another run is still going. Settings: `raindrop_per_run` in `group_vars/all.yml`.
+
+### Set up Raindrop
+
+1. Raindrop: Settings, Integrations, create an app (any name), open it and press **Create test token**. Copy the token.
+2. 💻 In n8n (browser): Credentials, New, **Header Auth**. Name: `Authorization`. Value: `Bearer ` then the token. Name the credential "Raindrop token". Open the workflow "Raindrop to inbox", click the node "Get bookmarks" and pick that credential.
+3. 💻 On your PC: apply the role (the command in "Set it up"), so the Dell gets the `raindrop` job and the new `process` prompt.
+4. In n8n, press Execute Workflow once and read the output of "Raindrop (SSH)": it prints what it imported and what is left. Then activate the workflow.
 
 ## Add a job
 

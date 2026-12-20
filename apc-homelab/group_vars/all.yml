@@ -50,6 +50,7 @@ brain_run_jobs:
   - vault-review
   - newsletters
   - explain
+  - raindrop
 # Weekly vault review (docs/brain-run-jobs.md). Folders to pick the note of the week from,
 # comma-separated, relative to the vault. vault_review_exclude lists top-level folders to
 # leave out of the link graph entirely (for example Templates). vault_review_pick_skip lists
@@ -59,6 +60,9 @@ brain_run_jobs:
 vault_review_folders: "Resources,To Organize"
 vault_review_exclude: ""
 vault_review_pick_skip: "SKILL.md,CLAUDE.md,AGENTS.md,README.md,_*,*/skills/*,*/Templates*/*"
+# Raindrop to Clippings (docs/brain-run-jobs.md): bookmarks handled per run, newest first. Each
+# one is fetched and later summarised by Claude, so a big collection arrives over several runs.
+raindrop_per_run: 5
 claude_bin: /home/agent/.local/bin/claude
 claude_headless_settings: /etc/brain/claude-headless.json
 # Remote Control: the folder sessions start in, and the name shown in claude.ai/code.

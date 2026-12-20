@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Managed by Ansible (apc-homelab).
+# Job for `brain-run raindrop` (n8n's "Raindrop to inbox" workflow calls it before `process`).
+# Turns the raindrop-<id>.json files n8n saved in the inbox into clippings in the inbox (with the
+# page text), skipping bookmarks it already imported. Reads the vault; writes nothing to it.
+set -euo pipefail
+
+[[ $# -eq 0 ]] || { echo "raindrop: takes no argument" >&2; exit 2; }
+
+# One run at a time. A second caller waits: n8n would rather wait than skip its bookmarks.
+mkdir -p "$HOME/.cache"
+exec 9>"$HOME/.cache/brain-run-raindrop.lock"
+flock -w 900 9 || { echo "raindrop: another run is still going" >&2; exit 75; }
+
+exec python3 "{{ brain_run_dir }}/lib/raindrop.py" \
+  --inbox "{{ inbox_dir }}" \
+  --vault "{{ vault_root }}/{{ vault_name }}" \
+  --state "$HOME/.cache/brain-run-raindrop.json" \
+  --limit "{{ raindrop_per_run }}"

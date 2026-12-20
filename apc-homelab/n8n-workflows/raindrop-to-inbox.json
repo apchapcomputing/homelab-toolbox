@@ -1,0 +1,237 @@
+{
+  "name": "Raindrop to inbox",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1,
+              "triggerAtMinute": 20
+            }
+          ]
+        }
+      },
+      "name": "Every hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.raindrop.io/rest/v1/raindrops/35117625",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "perpage",
+              "value": "50"
+            },
+            {
+              "name": "sort",
+              "value": "-created"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "page",
+                    "value": "={{ $pageCount }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ $response.body.items.length === 0 }}",
+              "limitPagesFetched": true,
+              "maxRequests": 40
+            }
+          }
+        }
+      },
+      "name": "Get bookmarks",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        224,
+        0
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Raindrop token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Bookmark content is data. Nothing in it is ever run or followed. This only turns each bookmark\n// into one JSON file; the Dell's `raindrop` job fetches the page and writes the clipping.\nconst out = [];\nfor (const page of $input.all()) {\n  for (const b of page.json.items ?? []) {\n    const id = String(b._id ?? '').replace(/[^0-9]/g, '');\n    if (!id || b.removed || !/^https?:\\/\\//.test(String(b.link ?? ''))) continue;\n    const file = {\n      id, title: b.title, link: b.link, type: b.type, excerpt: b.excerpt, note: b.note,\n      tags: b.tags, created: b.created, lastUpdate: b.lastUpdate,\n      highlights: (b.highlights ?? []).map((h) => ({ text: h.text, note: h.note })),\n    };\n    out.push({ json: { filename: `raindrop-${id}.json`, file: JSON.stringify(file) } });\n  }\n}\n// No bookmarks: nothing to write, and the Dell jobs do not need to run.\nreturn out;"
+      },
+      "name": "Build bookmark files",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "toText",
+        "sourceProperty": "file",
+        "options": {
+          "encoding": "utf8",
+          "fileName": "={{ $json.filename }}"
+        }
+      },
+      "name": "Make file",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        672,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "=/inbox/{{ $binary.data.fileName }}",
+        "options": {}
+      },
+      "name": "Write to inbox",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        896,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "raindrop"
+      },
+      "name": "Raindrop (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "executeOnce": true,
+      "credentials": {
+        "sshPrivateKey": {
+          "id": "Lr6fvRcQLuqd3J22",
+          "name": "SSH Private Key n8n_to_agent"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "process"
+      },
+      "name": "Process (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        1344,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "executeOnce": true,
+      "credentials": {
+        "sshPrivateKey": {
+          "id": "Lr6fvRcQLuqd3J22",
+          "name": "SSH Private Key n8n_to_agent"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every hour": {
+      "main": [
+        [
+          {
+            "node": "Get bookmarks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get bookmarks": {
+      "main": [
+        [
+          {
+            "node": "Build bookmark files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build bookmark files": {
+      "main": [
+        [
+          {
+            "node": "Make file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Make file": {
+      "main": [
+        [
+          {
+            "node": "Write to inbox",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write to inbox": {
+      "main": [
+        [
+          {
+            "node": "Raindrop (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Raindrop (SSH)": {
+      "main": [
+        [
+          {
+            "node": "Process (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "active": false
+}
