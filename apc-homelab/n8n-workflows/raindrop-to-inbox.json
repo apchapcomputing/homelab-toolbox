@@ -6,14 +6,14 @@
         "rule": {
           "interval": [
             {
-              "field": "hours",
-              "hoursInterval": 1,
+              "field": "days",
+              "triggerAtHour": 3,
               "triggerAtMinute": 20
             }
           ]
         }
       },
-      "name": "Every hour",
+      "name": "Every night",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [
@@ -162,7 +162,7 @@
     }
   ],
   "connections": {
-    "Every hour": {
+    "Every night": {
       "main": [
         [
           {
