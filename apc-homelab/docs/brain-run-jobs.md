@@ -12,22 +12,27 @@ The dispatcher runs `/usr/local/bin/brain-run.d/<job>` and nothing else. That fo
 | Job | What it does | Writes |
 |---|---|---|
 | `process` | Moves notes from `/srv/inputs` into `make/Input/Clippings`, then runs Claude Code on clippings with an empty summary. Also run hourly by `brain-run.timer`. | Clippings, through Claude (policy in `/etc/brain/claude-headless.json`) |
-| `vault-review` | Weekly review of the `make` vault, below. | Nothing (read-only) |
+| `vault-review` | Weekly review of the `make` vault, below. | Nothing in the vault (read-only; it remembers past picks in `~/.cache`) |
 
 ## Vault review
 
 n8n runs it every Friday at 08:00 (`n8n-workflows/vault-review-weekly.json`) and sends what it prints to Telegram.
 
 1. A script reads every note and builds the link graph from `[[wikilinks]]` (with aliases, headings, blocks and embeds) and relative `[text](Note.md)` links. Links inside code do not count. A link to a note that does not exist does not count either.
-2. It picks one note, at random, from `vault_review_folders` (`Resources` and `To Organize`). The pick is seeded by the ISO week, so running it twice in one week gives the same note.
+2. It picks one note from `vault_review_folders` (`Resources` and `To Organize`). Notes that look like tool files are never picked: anything matching `vault_review_pick_skip` (by default `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `README.md`, files starting with `_`, and anything under a `skills` or `Templates…` folder). If nothing is left to pick, the job stops and the Telegram message says so; it does not pick from another folder. Among the rest the pick is random but weighted:
+   - a note with no incoming and no outgoing links is 4 times as likely;
+   - a note added in the last 30 days is 2 times as likely (the date is the git commit that added it, because Obsidian Sync resets file dates; a note not committed yet uses its file date);
+   - a note an earlier review already picked is left out until every note has been picked once, then the history starts again.
+
+   The pick is seeded by the ISO week, and the last pick is remembered, so running it twice in one week gives the same note. The history is a small file at `~agent/.cache/brain-run-vault-review.json`, outside the vault. Delete it to start the rotation over.
 3. It builds a shortlist of up to 30 notes that share tags or words with that note, leaving out notes it already links to or from. Claude runs with **no tools** and gets only the chosen note and that shortlist. It answers with up to 5 links and a reason each. Any path that is not on the shortlist is dropped. If Claude fails or answers badly, the digest falls back to the top 3 keyword matches and says so.
 4. It prints a short plain-text digest: the note of the week and the suggested links with a reason each. n8n sends that to Telegram. It does not list unlinked notes.
 
-The job is read-only: it writes nothing to the vault, and Claude has no tools. Notes in the chosen folders are sent to Claude, as `process` already does for clippings.
+The job is read-only: it writes nothing to the vault (only the pick history above, in the agent's home), and Claude has no tools. Notes in the chosen folders are sent to Claude, as `process` already does for clippings.
 
-Settings are in `group_vars/all.yml`: `vault_review_folders` and `vault_review_exclude` (top-level folders to leave out entirely, so they are never suggested, comma-separated, for example `Templates`).
+Settings are in `group_vars/all.yml`: `vault_review_folders`; `vault_review_pick_skip` (comma-separated patterns; one without `/` is matched against the file name, one with `/` against the whole path, `*` matches anything, case is ignored); and `vault_review_exclude` (top-level folders to leave out entirely, so they are never picked or suggested, for example `Templates`). A skipped tool file can still be suggested as a link target.
 
-Exit codes: 0 done, 2 bad arguments, 3 no notes in the folders, 75 another review is running. The n8n workflow sends a message for every outcome.
+Exit codes: 0 done, 2 bad arguments, 3 no note to pick from in the folders, 75 another review is running. The n8n workflow sends a message for every outcome.
 
 ### Set it up
 

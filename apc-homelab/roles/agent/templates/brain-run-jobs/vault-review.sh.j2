@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Managed by Ansible (apc-homelab).
 # Job for `brain-run vault-review` (n8n's weekly schedule calls it).
-# Finds notes with no links, picks one note for the week, asks Claude (no tools) which notes it
-# should link to, and prints a short digest. It is read-only: it writes nothing to the vault.
+# Picks one note for the week (favouring notes with no links, new notes and notes not picked
+# before), asks Claude (no tools) which notes it should link to, and prints a short digest.
+# It writes nothing to the vault; it only remembers past picks in ~/.cache.
 set -euo pipefail
 
 [[ $# -eq 0 ]] || { echo "vault-review: takes no argument" >&2; exit 2; }
@@ -16,5 +17,7 @@ exec python3 "{{ brain_run_dir }}/lib/vault_review.py" \
   --vault "{{ vault_root }}/{{ vault_name }}" \
   --folders "{{ vault_review_folders }}" \
   --exclude "{{ vault_review_exclude }}" \
+  --pick-skip "{{ vault_review_pick_skip }}" \
+  --state "$HOME/.cache/brain-run-vault-review.json" \
   --claude-bin "{{ claude_bin }}" \
   --settings "{{ claude_headless_settings }}"

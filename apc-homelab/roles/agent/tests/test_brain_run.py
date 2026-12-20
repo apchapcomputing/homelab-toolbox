@@ -3,6 +3,7 @@
 The templates only use plain {{ name }} substitutions, so a regex stands in for Jinja here.
 Run:  python3 -m unittest discover -s apc-homelab/roles/agent/tests
 """
+import json
 import os
 import re
 import stat
@@ -208,6 +209,7 @@ class VaultReviewJobTest(unittest.TestCase):
             "vault_name": "make",
             "vault_review_folders": "Resources,To Organize",
             "vault_review_exclude": "",
+            "vault_review_pick_skip": "SKILL.md",
             "claude_bin": "",
             "claude_headless_settings": "",
         }))
@@ -226,6 +228,21 @@ class VaultReviewJobTest(unittest.TestCase):
         self.assertIn("Note of the week: Resources/Gardens", r.stdout)
         self.assertNotIn("Unlinked", r.stdout)
         self.assertEqual(sorted(p.name for p in self.vault.rglob("*.md")), ["Gardens.md", "Lonely.md", "Soil.md"])
+
+    def test_picks_are_remembered_in_the_home_cache_and_skip_patterns_apply(self):
+        (self.vault / "Resources" / "SKILL.md").write_text("tool file")
+        first = self.call("vault-review")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertNotIn("SKILL", first.stdout)
+        state = json.loads((self.home / ".cache" / "brain-run-vault-review.json").read_text())
+        self.assertEqual(state["pick"], "Resources/Gardens.md")
+        self.assertEqual(self.call("vault-review").stdout, first.stdout)
+
+    def test_only_tool_files_in_the_folders_gives_a_message_and_exit_3(self):
+        (self.vault / "Resources" / "Gardens.md").rename(self.vault / "Resources" / "SKILL.md")
+        r = self.call("vault-review")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("No notes to pick from in Resources, To Organize (tool files are skipped).", r.stdout)
 
     def test_a_second_review_while_one_runs_is_refused(self):
         import fcntl

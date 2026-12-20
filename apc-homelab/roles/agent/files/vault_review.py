@@ -2,17 +2,21 @@
 """Weekly review of an Obsidian vault, run by `brain-run vault-review`.
 
 1. Build the link graph (plain code, no LLM), so notes that are already linked are not suggested.
-2. Pick one note from the chosen folders. It is the same note for a whole ISO week.
+2. Pick one note from the chosen folders, leaving out tool files (SKILL.md, templates, ...) and
+   favouring notes with no links, new notes, and notes not picked before. It is the
+   same note for a whole ISO week.
 3. Ask Claude, with no tools, which other notes that note should link to. Claude sees a
    shortlist built here and its answer is checked against that list.
 4. Print a short plain-text digest. n8n sends it to Telegram.
 
 This script is read-only: it writes nothing to the vault. (It makes one temporary empty
-folder as Claude's working directory and removes it.)
+folder as Claude's working directory and removes it.) With --state it keeps a small JSON file
+of past picks, outside the vault.
 Exit codes: 0 done, 2 bad arguments, 3 no notes to pick from.
 """
 import argparse
 import datetime
+import fnmatch
 import json
 import os
 import posixpath
@@ -21,6 +25,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -40,6 +45,9 @@ STOPWORDS = frozenset(
 )
 SHORTLIST_SIZE = 30
 MAX_SUGGESTIONS = 5
+NO_LINKS_WEIGHT = 4  # a note with no incoming and no outgoing links is this much more likely
+RECENT_WEIGHT = 2    # so is a note added in the last RECENT_DAYS days
+RECENT_DAYS = 30
 
 
 def log(message):
@@ -149,11 +157,116 @@ def find_orphans(notes, outgoing, incoming):
 
 # ---------------------------------------------------------------- picking and matching
 
-def pick_note(notes, folders, week):
-    """One note from the folders, the same one every time for the same week key."""
+def in_folders(notes, folders):
     prefixes = [f.strip().strip("/") + "/" for f in folders if f.strip().strip("/")]
-    pool = sorted(n for n in notes if any(n.startswith(p) for p in prefixes))
-    return random.Random(week).choice(pool) if pool else None
+    return sorted(n for n in notes if any(n.startswith(p) for p in prefixes))
+
+
+def is_skipped(path, patterns):
+    """True if the note matches a skip pattern. A pattern without "/" is matched against the file
+    name; one with "/" against the whole path (`*` also matches "/"). Case is ignored."""
+    low = path.lower()
+    name = posixpath.basename(low)
+    for pattern in patterns:
+        p = pattern.strip().lower()
+        if not p:
+            continue
+        if "/" in p:
+            if fnmatch.fnmatchcase("/" + low, p if p.startswith("*") or p.startswith("/") else "/" + p):
+                return True
+        elif fnmatch.fnmatchcase(name, p):
+            return True
+    return False
+
+
+def pick_weight(note, outgoing, incoming, added, now, recent_days=RECENT_DAYS):
+    weight = 1
+    if not outgoing.get(note) and not incoming.get(note):
+        weight *= NO_LINKS_WEIGHT
+    born = added.get(note)
+    if born is not None and now - born <= recent_days * 86400:
+        weight *= RECENT_WEIGHT
+    return weight
+
+
+def pick_note(notes, folders, week, skip=(), outgoing=None, incoming=None, added=None,
+              seen=(), now=None):
+    """One note from the folders, the same one every time for the same inputs and week key.
+
+    Tool files matching `skip` are never picked. Notes in `seen` (picked in earlier weeks) are left
+    out until every eligible note has been seen. Among the rest, notes with no links and notes added
+    in the last RECENT_DAYS days (`added`: note -> unix time) are more likely. Returns (note, every_note_was_seen); note is None if there is
+    nothing eligible."""
+    outgoing, incoming, added = outgoing or {}, incoming or {}, added or {}
+    now = time.time() if now is None else now
+    pool = [n for n in in_folders(notes, folders) if not is_skipped(n, skip)]
+    if not pool:
+        return None, False
+    seen = set(seen)
+    fresh = [n for n in pool if n not in seen]
+    wrapped = not fresh
+    if wrapped:
+        fresh = pool
+    weights = [pick_weight(n, outgoing, incoming, added, now) for n in fresh]
+    return random.Random(week).choices(fresh, weights=weights, k=1)[0], wrapped
+
+
+def git_added_times(vault):
+    """note -> unix time of the commit that added it, from one `git log`. Empty if the vault is not
+    a git repository or git fails. File dates are no use here: Obsidian Sync resets them."""
+    try:
+        run = subprocess.run(
+            ["git", "-c", "core.quotepath=off", "-C", str(vault), "log", "--relative",
+             "--diff-filter=A", "--name-only", "--format=@%at"],
+            capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if run.returncode != 0:
+        return {}
+    added, stamp = {}, None
+    for line in run.stdout.splitlines():
+        if re.fullmatch(r"@\d+", line):
+            stamp = int(line[1:])
+        elif line.lower().endswith(".md") and stamp is not None:
+            added.setdefault(line, stamp)  # newest first: keep the latest time it was added
+    return added
+
+
+def note_added_times(vault, notes):
+    """When each note appeared: the git commit that added it, else the file's modified time
+    (right for a note that is not committed yet)."""
+    from_git = git_added_times(vault)
+    times = {}
+    for n in notes:
+        if n in from_git:
+            times[n] = from_git[n]
+            continue
+        try:
+            times[n] = (Path(vault) / n).stat().st_mtime
+        except OSError:
+            pass
+    return times
+
+
+def load_state(path):
+    """{"week": ..., "pick": ..., "seen": [...]}; anything unreadable counts as no history."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_state(path, state):
+    """Write atomically. A failure is logged, never fatal: the digest matters more."""
+    target = Path(path)
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError as exc:
+        log("could not save %s: %s" % (target, exc))
 
 
 def split_front(text):
@@ -339,6 +452,9 @@ def main(argv=None):
     parser.add_argument("--vault", required=True, help="the vault folder")
     parser.add_argument("--folders", default="Resources,To Organize", help="comma-separated folders to pick the note from")
     parser.add_argument("--exclude", default="", help="comma-separated top-level folders to leave out, such as Templates")
+    parser.add_argument("--pick-skip", default="", help="comma-separated patterns for notes that are never picked "
+                        "(file name such as SKILL.md or _*, or a path such as */skills/*); they can still be suggested as links")
+    parser.add_argument("--state", default="", help="JSON file that remembers past picks (outside the vault); empty = no memory")
     parser.add_argument("--week", default="", help="week key such as 2026-W52 (default: this week)")
     parser.add_argument("--claude-bin", default="", help="path to claude; empty skips the suggestions step")
     parser.add_argument("--settings", default="", help="Claude settings file")
@@ -358,12 +474,24 @@ def main(argv=None):
 
     notes = list_notes(vault, skip_top)
     outgoing, incoming = build_graph(vault, notes)
+    skip = [p for p in args.pick_skip.split(",") if p.strip()]
 
-    chosen = pick_note(notes, folders, week)
-    if chosen is None:
-        log("no notes found in: %s" % ", ".join(folders))
-        sys.stdout.write("Vault review %s\n\nNo notes found in %s.\n" % (week, ", ".join(folders)))
+    state = load_state(args.state) if args.state else {}
+    seen = [n for n in state.get("seen", []) if isinstance(n, str)]
+    eligible = [n for n in in_folders(notes, folders) if not is_skipped(n, skip)]
+    if not eligible:
+        log("no notes to pick from in: %s" % ", ".join(folders))
+        sys.stdout.write("Vault review %s\n\nNo notes to pick from in %s%s.\n" % (
+            week, ", ".join(folders), " (tool files are skipped)" if skip else ""))
         return 3
+
+    # Running again in the same week keeps the note, even if links or dates changed since.
+    chosen = state.get("pick") if state.get("week") == week else None
+    if chosen not in eligible:
+        chosen, wrapped = pick_note(notes, folders, week, skip, outgoing, incoming,
+                                    note_added_times(vault, eligible), seen)
+        if wrapped:
+            seen = []
 
     linked = outgoing[chosen] | incoming[chosen]
     candidates = shortlist(vault, chosen, notes, linked)
@@ -379,6 +507,9 @@ def main(argv=None):
 
     counts = (len(outgoing[chosen]), len(incoming[chosen]))
     sys.stdout.write(render_digest(week, chosen, counts, suggestions, how))
+    if args.state:
+        seen = [n for n in seen if n in eligible and n != chosen] + [chosen]
+        save_state(args.state, {"week": week, "pick": chosen, "seen": seen})
     return 0
 
 
