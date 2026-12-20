@@ -148,6 +148,94 @@ class RunTest(RunCase):
         self.assertEqual(sorted(p.name for p in self.inbox.iterdir()), ["mail-1.txt", "note.md"])
 
 
+class InsightsTest(RunCase):
+    """Ties to the notes in Input/Insights: optional, and never invented."""
+    def setUp(self):
+        super().setUp()
+        self.vault = Path(self.tmp.name) / "vault"
+        self.folder = self.vault / "Input" / "Insights"
+        self.folder.mkdir(parents=True)
+        (self.folder / "Systems beat discipline.md").write_text(
+            "---\ntags:\n  - insight\n---\n\n> [!danger] Generated\n> GENERATED CLIPPING LIST\n\nWillpower fails; set up the environment instead.\n")
+        (self.folder / "Everyone is an artist, until the bills are due..md").write_text("Money shapes art.\n")
+        (self.folder / "Hanlon's Razor.md").write_text("don't assume malice when wrongdoing can be explained by stupidity")
+
+    def run_with_vault(self, reply):
+        self.article()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = ex.main(["--inbox", str(self.inbox), "--id", "20261220", "--vault", str(self.vault),
+                            "--claude-bin", self.fake_claude(reply)])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_notes_are_read_without_frontmatter_or_generated_callouts(self):
+        notes, problems = ex.read_insights(self.vault)
+        self.assertEqual(problems, [])
+        self.assertEqual([n for n, _ in notes], ["Everyone is an artist, until the bills are due.", "Hanlon's Razor", "Systems beat discipline"])
+        text = dict(notes)["Systems beat discipline"]
+        self.assertEqual(text, "Willpower fails; set up the environment instead.")
+
+    def test_limits_symlinks_hidden_files_and_a_missing_folder(self):
+        (self.folder / "Long.md").write_text("x" * (ex.MAX_INSIGHT_CHARS + 500))
+        outside = Path(self.tmp.name) / "outside.md"
+        outside.write_text("OUTSIDE")
+        (self.folder / "Link.md").symlink_to(outside)
+        (self.folder / ".hidden.md").write_text("HIDDEN")
+        (self.folder / "sub").mkdir()
+        (self.folder / "sub" / "Deep.md").write_text("DEEP")
+        notes = dict(ex.read_insights(self.vault)[0])
+        self.assertEqual(len(notes["Long"]), ex.MAX_INSIGHT_CHARS)
+        self.assertNotIn("Link", notes)
+        self.assertNotIn(".hidden", notes)
+        self.assertNotIn("Deep", notes)
+        self.assertEqual(ex.read_insights(self.vault / "nope")[0], [])
+        self.assertTrue(ex.read_insights(self.vault / "nope")[1])
+
+    def test_a_real_tie_is_kept_and_named_exactly(self):
+        reply = GOOD + "\n## Ties to my insights\n- **systems beat discipline**: the emus beat the soldiers because the plan relied on effort, not on a system that fit them.\n"
+        code, out, err = self.run_with_vault(reply)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.rstrip().endswith("- **Systems beat discipline**: the emus beat the soldiers because the plan relied on effort, not on a system that fit them."), out)
+        self.assertIn("## Ties to my insights", out)
+
+    def test_invented_or_empty_ties_are_dropped_and_the_section_is_left_out(self):
+        for tie in ("- **Power corrupts**: they were made up and should not appear here at all.\n",
+                    "- **Hanlon's Razor**:\n",
+                    "None.\n", ""):
+            code, out, err = self.run_with_vault(GOOD + "\n## Ties to my insights\n" + tie)
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("Ties to my insights", out, tie)
+            self.assertEqual(out.strip(), GOOD.strip())
+
+    def test_a_mix_keeps_only_the_real_ones_and_at_most_three(self):
+        reply = GOOD + "\n## Ties to my insights\n- **Fake note**: not a real note of mine at all.\n" + "".join(
+            "- **%s**: a specific link to the article, number %d.\n" % (n, i)
+            for i, n in enumerate(["Hanlon's Razor", "Systems beat discipline", "Everyone is an artist, until the bills are due.", "Hanlon's Razor"]))
+        _, out, _ = self.run_with_vault(reply)
+        ties = out.split("## Ties to my insights\n")[1].strip().splitlines()
+        self.assertEqual(len(ties), 3)
+        self.assertNotIn("Fake note", out)
+
+    def test_without_insights_a_ties_section_is_never_printed(self):
+        reply = GOOD + "\n## Ties to my insights\n- **Hanlon's Razor**: a specific link to the article here.\n"
+        self.article()
+        code, out, _ = self.run_main(claude=self.fake_claude(reply))
+        self.assertEqual((code, out.strip()), (0, GOOD.strip()))
+
+    def test_the_prompt_has_the_notes_and_tells_claude_not_to_force_ties(self):
+        self.run_with_vault(GOOD)
+        prompt = self.prompt_file.read_text()
+        self.assertIn("--- Systems beat discipline ---\nWillpower fails", prompt)
+        self.assertNotIn("GENERATED CLIPPING LIST", prompt)
+        self.assertIn("leave this section out completely", prompt)
+        self.assertIn("A shared word or topic is not a connection", prompt)
+
+    def test_no_insights_means_the_plain_two_section_prompt(self):
+        prompt = ex.build_prompt("T", "body")
+        self.assertNotIn("MY INSIGHTS", prompt)
+        self.assertNotIn(ex.TIES, prompt)
+
+
 class DispatcherTest(RunCase):
     def setUp(self):
         super().setUp()
@@ -157,7 +245,8 @@ class DispatcherTest(RunCase):
         for name in ("vault_review.py", "explain.py"):
             (jobs / "lib" / name).write_text((FILES / name).read_text())
         write_script(jobs / "explain", render("brain-run-jobs/explain.sh.j2", {
-            "brain_run_dir": jobs, "inbox_dir": self.inbox, "claude_bin": self.fake_claude(GOOD), "claude_headless_settings": "",
+            "brain_run_dir": jobs, "inbox_dir": self.inbox, "vault_root": root / "vaults", "vault_name": "make",
+            "claude_bin": self.fake_claude(GOOD), "claude_headless_settings": "",
         }))
         self.dispatcher = root / "brain-run"
         write_script(self.dispatcher, render("brain-run.sh.j2", {"brain_run_dir": jobs}))

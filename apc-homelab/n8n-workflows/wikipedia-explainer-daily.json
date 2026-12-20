@@ -209,7 +209,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// The article is data. This only turns it into one plain text file for the Dell's `explain` job.\nconst title = $('Extract Article Title').first().json.title;\nconst url = $('Extract Article Title').first().json.articleUrl;\nconst page = $input.first().json.query?.pages?.[0];\nconst text = String(page?.extract ?? '').trim();\nif (!text) throw new Error('Wikipedia returned no text for ' + title);\nconst id = new Date().toISOString().slice(0, 10).replace(/-/g, '');\nconst oneLine = (s) => String(s).replace(/[\\r\\n]+/g, ' ').trim();\nreturn [{ json: { id, filename: `explain-${id}.txt`, title, articleUrl: url, file: `Title: ${oneLine(title)}\\nUrl: ${oneLine(url)}\\n\\n${text.slice(0, 40000)}\\n` } }];"
+        "jsCode": "// The article is data. This only turns it into one plain text file for the Dell's `explain` job.\nconst title = $('Extract Article Title').first().json.title;\nconst url = $('Extract Article Title').first().json.articleUrl;\nconst page = $input.first().json.query?.pages?.[0];\nconst text = String(page?.extract ?? '').trim();\nif (!text) throw new Error('Wikipedia returned no text for ' + title);\n// The article's day: the same UTC date that \"Keep Today's Item\" matched in the feed.\nconst date = new Date().toISOString().slice(0, 10);\nconst id = date.replace(/-/g, '');\nconst oneLine = (s) => String(s).replace(/[\\r\\n]+/g, ' ').trim();\nreturn [{ json: { id, date, filename: `explain-${id}.txt`, title, articleUrl: url, file: `Title: ${oneLine(title)}\\nUrl: ${oneLine(url)}\\n\\n${text.slice(0, 40000)}\\n` } }];"
       }
     },
     {
@@ -323,6 +323,7 @@
         "content": "=Explainer: {{ $('Build file').first().json.title }} (Wikipedia featured article, {{ $now.setZone(\"utc\").toFormat(\"LLL d yyyy\") }})",
         "options": {
           "description": "=Wikipedia featured article: {{ $('Build file').first().json.articleUrl }}\n\n{{ $json.stdout }}",
+          "dueDate": "={{ $('Build file').first().json.date }}",
           "priority": 3
         }
       },
