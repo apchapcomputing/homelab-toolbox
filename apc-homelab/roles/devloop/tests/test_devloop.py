@@ -45,8 +45,8 @@ class Pure(unittest.TestCase):
                tg_msg(12, "hi from stranger", user=8), tg_msg(13, "other chat", chat=6), tg_msg(14, "/start")]
         off, answers, feedback = dl.parse_telegram(ups, 5, 7, {"99": "T3"})
         self.assertEqual(off, 15)
-        self.assertEqual(answers, [("T3", "defaults are fine")])
-        self.assertEqual(feedback, ["button is ugly"])
+        self.assertEqual(answers, [("T3", "defaults are fine", 10)])
+        self.assertEqual(feedback, [("button is ugly", 11)])
 
     def test_route_feedback(self):
         self.assertEqual(dl.route_feedback("logo too big", ["Questward"]), ("Questward", "logo too big"))
@@ -288,6 +288,7 @@ class FakeGit:
         self.tmp, self.ran, self.porcelain = Path(tmp), [], " M src/a.ts\n"
         self.diff_names = "src/a.ts\n"
         self.commits = 0
+        self.lost = set()                   # commits that are no longer on the branch
 
     @property
     def sha(self):
@@ -306,8 +307,8 @@ class FakeGit:
     def prepare(self, wt):
         return self.tmp / ".git"
 
-    def has_local_branch(self, clone, b):
-        return True
+    def has_commit(self, clone, sha, branch):
+        return sha not in self.lost
 
     def has_commits(self, clone, s):
         return True
@@ -573,7 +574,9 @@ class Implement(Base):
         self.loop.implement()
         self.assertEqual(self.td.section_of("T5"), "ready")
         self.assertEqual(self.state.failures("todoist:T5"), 0)
-        self.assertEqual(self.state.resume("todoist:T5")["stage"], "implement")
+        run = self.loop.journal.get("Questward", "T5", dl.spec_of(self.td.tasks_[0]["description"]))
+        self.assertEqual(run.stage, "wip")
+        self.assertEqual(run.commit_sha, self.git.sha)
 
     def test_dependencies_and_feedback_first(self):
         self.td.task("A", "ready", body="## Dependencies\ntodoist:B\n")
@@ -695,6 +698,435 @@ class RunnerTests(Base):
         self.git.porcelain = ""
         self.replies["implement"] = {"outcome": "done"}     # changed no files -> failure
         self.assertTrue(self.runner().cycle(triage=True, refine="all", implement=True))
+
+
+class Died(BaseException):
+    """The process dies here: nothing catches it, as with a SIGKILL or a power cut."""
+
+
+class JournalTests(unittest.TestCase):
+    def test_a_run_is_keyed_by_app_task_and_spec(self):
+        j = dl.Journal(":memory:")
+        self.assertEqual(j.begin("A", "1", "v1").attempts, 1)
+        j.advance("A", "1", "v1", "coded", "abc", note="x")
+        run = j.begin("A", "1", "v1")                      # a second attempt keeps its progress
+        self.assertEqual((run.stage, run.commit_sha, run.attempts, run.detail), ("coded", "abc", 2, {"note": "x"}))
+        self.assertEqual(j.begin("A", "1", "v2").stage, "started")        # a new spec starts over
+        self.assertIsNone(j.get("B", "1", "v1"))                           # another app is separate
+        self.assertTrue(run.reached("wip") and not run.reached("reviewed"))
+
+    def test_a_finished_run_starts_over_when_the_task_comes_back(self):
+        j = dl.Journal(":memory:")
+        j.begin("A", "1", "v1")
+        j.advance("A", "1", "v1", "done", "abc", 7)
+        run = j.begin("A", "1", "v1")
+        self.assertEqual((run.stage, run.commit_sha, run.pr_number, run.attempts), ("started", "", 0, 1))
+
+    def test_once_runs_once_and_remembers_the_reference(self):
+        j, calls = dl.Journal(":memory:"), []
+        self.assertEqual(j.once("A", "k", lambda: calls.append(1) or "id7"), "id7")
+        self.assertEqual(j.once("A", "k", lambda: calls.append(1) or "id8"), "id7")
+        self.assertEqual(len(calls), 1)
+
+    def test_once_after_a_failed_write_tries_again(self):
+        j = dl.Journal(":memory:")
+        with self.assertRaises(ValueError):
+            j.once("A", "k", lambda: (_ for _ in ()).throw(ValueError("down")))
+        self.assertEqual(j.once("A", "k", lambda: "ok"), "ok")
+
+    def test_once_checks_the_outside_world_after_a_crash_between_write_and_record(self):
+        j = dl.Journal(":memory:")
+        j.db.execute("INSERT INTO effects (app, key, status, updated_at) VALUES ('A', 'k', 'pending', 'x')")
+        self.assertEqual(j.once("A", "k", lambda: self.fail("wrote twice"), seen=lambda: "found"), "found")
+        self.assertEqual(j.once("A", "k", lambda: self.fail("wrote twice")), "found")
+
+    def test_prune_drops_old_rows_only(self):
+        j = dl.Journal(":memory:")
+        j.begin("A", "old", "v")
+        j.db.execute("UPDATE runs SET updated_at='2000-01-01T00:00:00+00:00'")
+        j.begin("A", "new", "v")
+        j.prune(30)
+        self.assertIsNone(j.get("A", "old", "v"))
+        self.assertIsNotNone(j.get("A", "new", "v"))
+
+    def test_journal_survives_a_restart(self):
+        path = Path(tempfile.mkdtemp()) / "journal.db"
+        dl.Journal(path).begin("A", "1", "v")
+        self.assertEqual(dl.Journal(path).get("A", "1", "v").stage, "started")
+
+
+class Recovery(Base):
+    """A run dies after it moved the task to In Progress. The next run finds it there."""
+
+    def restart(self):
+        """A new process: fresh objects, same board, same journal, same state file."""
+        self.loop = dl.Devloop(self.cfg, self.td, self.gh, self.git, False, dl.State(Path(self.tmp) / "state.json"),
+                               self.tg, "Questward", journal=self.loop.journal)
+        self.loop.load()
+        return self.loop
+
+    def comments(self, tid):
+        return [c["content"] for c in self.td.comments_.get(tid, [])]
+
+    def die_once_on(self, mode):
+        fired = []
+
+        def reply(prompt, local):
+            if not fired:
+                fired.append(1)
+                raise Died()
+            return {"outcome": "approve", "summary": "fine", "findings": []}
+        self.replies[mode] = reply
+
+    def test_died_during_review_carries_on_from_the_commit_without_coding_again(self):
+        self.td.task("R1", "ready")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "body"}
+        self.die_once_on("review")
+        self.loop.load()
+        with self.assertRaises(Died):
+            self.loop.implement()
+        self.assertEqual(self.td.section_of("R1"), "working")
+        run = self.loop.journal.get("Questward", "R1", dl.spec_of("## Size\nM\n"))
+        self.assertEqual((run.stage, run.commit_sha), ("coded", self.git.sha))
+
+        loop = self.restart()
+        loop.recover()
+        self.assertEqual(self.td.section_of("R1"), "ready")
+        self.assertIn("carry on from it", self.comments("R1")[-1])
+        loop.implement()
+        self.assertEqual(self.modes().count("implement"), 1)                # not coded a second time
+        self.assertEqual(self.td.section_of("R1"), "review")
+        self.assertEqual(len(self.gh.opened), 1)
+        self.assertEqual(self.loop.journal.get("Questward", "R1", dl.spec_of("## Size\nM\n")).stage, "done")
+
+    def implement_to_the_pr(self, task):
+        self.td.task(task, "ready")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "body"}
+        self.replies["review"] = {"outcome": "approve", "summary": "fine", "findings": []}
+        self.loop.load()
+
+    def opened_comments(self, task):
+        return [c for c in self.comments(task) if "Opened" in c]
+
+    def test_died_after_the_pr_opened_adopts_it_and_starts_its_verification(self):
+        self.implement_to_the_pr("R2")
+        real, fired = self.td.move, []
+
+        def move(tid, sid):
+            if sid == SECTIONS["review"] and not fired:
+                fired.append(1)
+                raise Died()
+            real(tid, sid)
+        self.td.move = move
+        with self.assertRaises(Died):
+            self.loop.implement()
+        self.assertEqual(self.td.section_of("R2"), "working")
+        self.assertEqual(len(self.gh.opened), 1)
+        self.assertTrue(self.gh.opened[0]["draft"])
+        self.assertEqual(self.state.get("verify", {}), {})                  # nobody was going to verify it
+
+        loop = self.restart()
+        loop.recover()
+        self.assertEqual(self.td.section_of("R2"), "review")
+        self.assertEqual(loop.state.get("verify", {})["todoist:R2"]["sha"], self.git.sha)
+        self.assertEqual(len(self.opened_comments("R2")), 1)
+        self.assertEqual(len(self.gh.opened), 1)
+        self.assertEqual(self.modes().count("implement"), 1)
+        self.gh.ci = {"ci": "success"}
+        self.cfg.raw["required_checks"] = []
+        loop.sync_reviews()                                                  # and CI can now make it ready
+        self.assertFalse(self.gh.prs["claude/task-R2"]["draft"])
+
+    def test_died_after_the_hand_over_started_finishes_it_without_a_second_comment(self):
+        self.implement_to_the_pr("R3")
+        real, fired = self.loop.journal.advance, []
+
+        def advance(app, task, spec, stage=None, *a, **kw):
+            if stage == "done" and not fired:
+                fired.append(1)
+                raise Died()
+            return real(app, task, spec, stage, *a, **kw)
+        self.loop.journal.advance = advance
+        with self.assertRaises(Died):
+            self.loop.implement()
+        self.assertEqual(self.td.section_of("R3"), "review")
+        self.assertEqual(len(self.opened_comments("R3")), 1)
+        self.loop.journal.advance = real
+
+        loop = self.restart()
+        loop.recover()                                   # a Review task the journal says was not finished
+        self.assertEqual(len(self.opened_comments("R3")), 1)
+        self.assertEqual(loop.journal.get("Questward", "R3", dl.spec_of("## Size\nM\n")).stage, "done")
+        loop.recover()
+        self.assertEqual(len(self.opened_comments("R3")), 1)
+
+    def test_a_pr_with_no_record_of_its_review_is_adopted_but_blocked(self):
+        self.td.task("B1", "working")
+        self.gh.prs["claude/task-B1"] = {"html_url": "https://gh/pr/9", "number": 9, "state": "open",
+                                         "base": {"ref": "develop"}, "draft": True, "head": {"sha": "x"}}
+        self.loop.load()
+        self.loop.recover()
+        self.assertEqual(self.td.section_of("B1"), "review")
+        self.assertIn("devloop: blocked", self.gh.labels)
+        self.assertTrue(self.gh.prs["claude/task-B1"]["draft"])
+        self.assertEqual(self.state.get("verify", {}), {})
+        self.assertIn("no record", self.comments("B1")[-1])
+
+    def test_died_in_the_second_review_round_keeps_the_first_round_and_its_fix(self):
+        self.td.task("RR", "ready")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "body"}
+        self.replies["fix"] = {"outcome": "done", "commit_message": "fix: y", "notes": "fixed it"}
+        state = {"round": 1, "died": False}
+
+        def review(prompt, local):
+            if state["round"] == 1:
+                if "QA engineer" in prompt:
+                    self.git.porcelain = " M src/a.ts\n"            # the fix will change a file
+                    return {"outcome": "changes", "summary": "bug", "findings": [
+                        {"severity": "high", "file": "src/a.ts", "issue": "off by one"}]}
+                if "product security engineer" in prompt:
+                    state["round"] = 2                              # round 1 is complete after prodsec
+            elif not state["died"]:
+                state["died"] = True
+                raise Died()
+            return {"outcome": "approve", "summary": "fine", "findings": []}
+        self.replies["review"] = review
+        self.loop.load()
+        with self.assertRaises(Died):
+            self.loop.implement()
+        self.assertEqual(self.modes(), ["implement", "review", "review", "fix", "review"])
+
+        loop = self.restart()
+        loop.recover()
+        loop.implement()
+        # Round 1 and its fix are not redone: only round 2's two reviews run after the restart.
+        self.assertEqual(self.modes(), ["implement", "review", "review", "fix", "review", "review", "review"])
+        body = self.gh.opened[0]["body"]
+        self.assertIn("**Round 1**", body)
+        self.assertIn("**Round 2**", body)
+        self.assertIn("Fix: fixed it", body)
+        self.assertEqual(self.td.section_of("RR"), "review")
+        self.assertEqual(len(self.gh.opened), 1)
+
+    def test_died_right_after_an_approving_round_does_not_review_again(self):
+        self.implement_to_the_pr("AP")
+        real, fired = self.loop.journal.advance, []
+
+        def advance(app, task, spec, stage=None, *a, **kw):
+            if stage == "reviewed" and not fired:
+                fired.append(1)
+                raise Died()
+            return real(app, task, spec, stage, *a, **kw)
+        self.loop.journal.advance = advance
+        with self.assertRaises(Died):
+            self.loop.implement()
+        self.assertEqual(self.modes(), ["implement", "review", "review"])
+        self.loop.journal.advance = real
+
+        loop = self.restart()
+        loop.recover()
+        loop.implement()
+        self.assertEqual(self.modes(), ["implement", "review", "review"])    # the approval was kept
+        self.assertEqual(self.td.section_of("AP"), "review")
+        self.assertIn("approved", self.gh.opened[0]["body"])
+
+    def test_a_comment_posted_but_not_recorded_is_not_posted_again(self):
+        self.td.task("C1", "ready")
+        self.loop.load()
+        s = self.loop.in_section("ready")[0]
+        self.td.comment("C1", "hello")
+        self.loop.journal.db.execute("INSERT INTO effects (app, key, status, updated_at) "
+                                     "VALUES ('Questward', 'C1:k', 'pending', 'x')")
+        self.loop.say(s, "k", "hello")
+        self.assertEqual(len(self.comments("C1")), 1)
+
+    def test_nothing_saved_goes_back_to_ready_with_the_reason(self):
+        self.td.task("N1", "working")
+        self.loop.load()
+        self.loop.recover()
+        self.assertEqual(self.td.section_of("N1"), "ready")
+        self.assertIn("start this task again", self.comments("N1")[-1])
+        self.assertIn("recovered", [j["kind"] for j in self.state.get("journal", [])])
+
+    def test_a_failed_move_is_retried_without_a_second_comment(self):
+        self.td.task("N2", "working")
+        real, fired = self.td.move, []
+
+        def move(tid, sid):
+            if not fired:
+                fired.append(1)
+                raise dl.ApiError(500, "down")
+            real(tid, sid)
+        self.td.move = move
+        self.loop.load()
+        with self.assertRaises(dl.ApiError):
+            self.loop.recover()
+        self.restart().recover()
+        self.assertEqual(self.td.section_of("N2"), "ready")
+        self.assertEqual(len(self.comments("N2")), 1)
+
+    def test_a_saved_commit_that_is_gone_starts_over(self):
+        self.td.task("L1", "working")
+        spec = dl.spec_of("## Size\nM\n")
+        self.loop.journal.begin("Questward", "L1", spec)
+        self.loop.journal.advance("Questward", "L1", spec, "coded", "gone", result={}, rounds=[])
+        self.git.lost.add("gone")
+        self.loop.load()
+        self.loop.recover()
+        self.assertEqual(self.td.section_of("L1"), "ready")
+        self.assertIn("no longer on the branch", self.comments("L1")[-1])
+        self.assertEqual(self.loop.journal.get("Questward", "L1", spec).stage, "started")
+
+    def test_progress_on_an_older_spec_is_not_reused(self):
+        self.td.task("V1", "working", body="## Size\nS\nnew spec")
+        old = dl.spec_of("## Size\nS\nold spec")
+        self.loop.journal.begin("Questward", "V1", old)
+        self.loop.journal.advance("Questward", "V1", old, "coded", "c9", result={}, rounds=[])
+        self.loop.load()
+        self.loop.recover()
+        self.assertIn("start this task again", self.comments("V1")[-1])
+
+    def test_an_old_closed_pr_is_not_adopted(self):
+        self.td.task("O1", "working")
+        self.gh.prs["claude/task-O1"] = {"html_url": "u", "number": 3, "state": "closed", "base": {"ref": "develop"}}
+        self.loop.load()
+        self.loop.recover()
+        self.assertEqual(self.td.section_of("O1"), "ready")
+        # And a Ready task with a closed PR is coded again: that is what "move it to Ready" asks for.
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "b"}
+        self.replies["review"] = {"outcome": "approve", "summary": "ok", "findings": []}
+        self.loop.load()
+        self.loop.implement()
+        self.assertEqual(self.modes().count("implement"), 1)
+
+    def test_an_open_pr_on_a_ready_task_is_adopted_not_coded_again(self):
+        self.td.task("A1", "ready")
+        self.gh.prs["claude/task-A1"] = {"html_url": "https://gh/pr/9", "number": 9, "state": "open",
+                                         "base": {"ref": "develop"}, "draft": True, "head": {"sha": "x"}}
+        self.loop.load()
+        self.loop.implement()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.td.section_of("A1"), "review")
+        self.assertIn("https://gh/pr/9", self.comments("A1")[-1])
+
+    def test_a_usage_limit_during_review_resumes_at_the_review(self):
+        self.td.task("U1", "ready")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "b"}
+        self.replies["review"] = dl.UsageLimit("limit")
+        self.loop.load()
+        self.loop.implement()
+        self.assertEqual(self.td.section_of("U1"), "ready")
+        self.assertEqual(self.loop.journal.get("Questward", "U1", dl.spec_of("## Size\nM\n")).stage, "coded")
+        self.replies["review"] = {"outcome": "approve", "summary": "ok", "findings": []}
+        loop = self.restart()
+        loop.implement()
+        self.assertEqual(self.modes().count("implement"), 1)
+        self.assertEqual(self.td.section_of("U1"), "review")
+
+    def test_a_push_that_fails_keeps_the_code_for_the_retry(self):
+        self.td.task("P1", "ready")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "b"}
+        self.replies["review"] = {"outcome": "approve", "summary": "ok", "findings": []}
+        real, fired = self.git.push, []
+
+        def push(clone, branch):
+            if not fired:
+                fired.append(1)
+                raise RuntimeError("git push failed: network")
+            real(clone, branch)
+        self.git.push = push
+        self.loop.load()
+        self.loop.implement()
+        self.assertEqual(self.td.section_of("P1"), "ready")
+        self.assertEqual(self.state.failures("todoist:P1"), 1)
+        loop = self.restart()
+        loop.stop = False
+        loop.implement()
+        self.assertEqual(self.modes().count("implement"), 1)
+        self.assertEqual(self.td.section_of("P1"), "review")
+
+    def test_dry_run_changes_nothing(self):
+        self.td.task("D1", "working")
+        self.loop.dry = True
+        self.loop.load()
+        self.loop.recover()
+        self.assertEqual(self.td.section_of("D1"), "working")
+        self.assertEqual(self.comments("D1"), [])
+
+    def test_the_summary_lists_what_was_recovered(self):
+        self.td.task("S1", "working")
+        self.loop.load()
+        self.loop.recover()
+        r = RunnerTests.runner(self)
+        self.assertIn("Recovered after an interruption (1)", r.summary_text(dt.datetime(2026, 12, 18, 7, 30)))
+
+
+class RetrySafe(Base):
+    def runner(self):
+        r = dl.Runner(Path("/dev/null"), [{"name": "Questward"}], self.cfg, self.state, "td", "gh",
+                      self.tg, False, self.loop.journal)
+        r._loops = [self.loop]
+        orig = dl.Todoist
+        dl.Todoist = lambda *a: self.td
+        self.addCleanup(setattr, dl, "Todoist", orig)
+        return r
+
+    def test_a_telegram_answer_read_twice_is_posted_once(self):
+        self.state.put("asked", {"555": "T8"})
+        self.tg.pending = [tg_msg(1, "use default", reply=555)]
+        r = self.runner()
+        r.poll_telegram()
+        self.state.put("tg_offset", 0)            # the process died before it saved the offset
+        r.poll_telegram()
+        self.assertEqual(self.td.replies, [("T8", "use default")])
+
+    def test_feedback_read_twice_is_queued_once(self):
+        self.tg.pending = [tg_msg(1, "logo too big")]
+        r = self.runner()
+        r.poll_telegram()
+        self.state.put("tg_offset", 0)
+        r.poll_telegram()
+        self.assertEqual([f["text"] for f in self.state.get("feedback", [])], ["logo too big"])
+
+    def test_triage_that_dies_halfway_reuses_its_plan_and_makes_each_task_once(self):
+        self.state.put("feedback", [{"at": "1", "app": "Questward", "text": "logo too big"}])
+        self.replies["triage"] = {"outcome": "done", "summary": "2 fixes", "tasks": [
+            {"title": "fix: logo", "body": "## Size\nS", "ready": True},
+            {"title": "fix: nav", "body": "## Size\nS", "ready": False}]}
+        real, n = self.td.add_task, []
+
+        def add_task(*a):
+            n.append(1)
+            if len(n) == 2:
+                raise dl.ApiError(500, "down")
+            return real(*a)
+        self.td.add_task = add_task
+        self.loop.load()
+        self.loop.triage()
+        self.assertTrue(self.loop.stop)
+        self.assertEqual([t[0] for t in self.td.added], ["fix: logo"])
+        self.assertEqual(len(self.state.get("feedback", [])), 1)           # still queued, and claimed
+
+        self.loop.load()
+        self.loop.triage()
+        self.assertEqual(self.modes().count("triage"), 1)                   # the plan was kept
+        self.assertEqual([t[0] for t in self.td.added], ["fix: logo", "fix: nav"])
+        self.assertEqual(self.state.get("feedback", []), [])
+        self.assertEqual(len(self.state.get("feedback_tasks", [])), 2)
+
+    def test_a_task_made_before_the_crash_is_found_not_made_again(self):
+        self.state.put("feedback", [{"at": "1", "app": "Questward", "text": "logo too big", "batch": "b1"}])
+        notes = "- logo too big"
+        desc = dl.compose_body("## Size\nS", f"Feedback sent on Telegram:\n{notes}")
+        self.td.task("made", "ready", body=desc, title="fix: logo")
+        j = self.loop.journal
+        j.once("Questward", "fb:b1:plan", lambda: dl.json.dumps(
+            {"summary": "", "tasks": [{"title": "fix: logo", "body": "## Size\nS", "ready": True}]}))
+        j.db.execute("INSERT INTO effects (app, key, status, updated_at) VALUES ('Questward', 'fb:b1:task0', 'pending', 'x')")
+        self.loop.load()
+        self.loop.triage()
+        self.assertEqual(self.td.added, [])
+        self.assertEqual(self.state.get("feedback_tasks", []), ["made"])
 
 
 class GitFormats(unittest.TestCase):

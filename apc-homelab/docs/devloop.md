@@ -8,7 +8,7 @@
 |---|---|---|
 | 6 PM | `refine` | Specs new MVP Backlog tasks (`max_refine_per_run`, 3 by default), so questions reach you before bed. |
 | 11 PM to 7 AM | `build` | Loops every 10 minutes: your Telegram answers, sync, feedback triage, re-refine the tasks you answered (never new ones, so no new questions overnight), implement. Doesn't start coding a task when it could run past 7 AM. After a Claude failure or a usage limit it waits 30 minutes. |
-| 7:30 AM | `summary` | What was released, merged and opened, fix tasks made from your feedback, what waits on you, PRs to review with the `develop` preview, and problems. On Telegram, and in the log. |
+| 7:30 AM | `summary` | What was released, merged and opened, tasks recovered after an interruption, fix tasks made from your feedback, what waits on you, PRs to review with the `develop` preview, and problems. On Telegram, and in the log. |
 | Every 15 min | `inbox` | Reads Telegram only: answers and feedback. No Claude. |
 
 Answer the evening questions on the tasks you want built: those get specced and coded that night. To run refine and then build by hand, wait for the first to finish: `sudo systemctl start devloop@refine && sudo systemctl start --no-block devloop@build`.
@@ -34,6 +34,12 @@ There are no labels. **"Needs your attention" means the task is in MVP Backlog a
 
 ## What it does each run (or build cycle)
 
+0. **Recover.** A task moves to In Progress before devloop starts on it, so a run that dies there (a reboot, a systemd timeout, an API error mid-step) leaves it in that column. Each cycle starts by looking at every task in In Progress and asking the journal (below) how far it got:
+   - **A PR is open** for `claude/task-<id>` (or the journal says this run opened it): the PR is adopted, and nothing is coded again. The journal knows which commit was reviewed, so the hand-over finishes as normal: the task moves to Review and the draft PR waits for CI. With no record of the review, the PR is blocked instead, and the comment says so.
+   - **The journal has a commit** that is still on the task branch: the task goes back to Ready with a comment, and the next implement carries on from that stage (the review, not the coding, if the code was already committed).
+   - **Anything else** (no record, the commit is gone from the branch, or you edited the description since): back to Ready with a comment that says why, and the work starts again.
+
+   The same check covers a task in Review whose hand-over never finished (the run died after moving it, before the draft PR was queued for CI). In Progress is devloop's column: a task you drag there by hand is put back in Ready with that comment.
 1. **Sync.** For each task in Review, find the PR from `claude/task-<id>`.
    - Open, and devloop is waiting on its CI: check the PR's commit (see "Verification" below). Otherwise nothing.
    - Merged into `develop`: one comment, "Merged into develop". The task stays in Review until `develop` reaches `main`. Tasks that depend on it can start now, since new work branches from `develop`.
@@ -84,7 +90,13 @@ A blocked PR is yours: fix it and mark it ready yourself, or close it and move t
 
 **Usage limits.** When a Claude run is refused for a usage or rate limit, nothing is marked failed. The task goes back to where it was, devloop stops for that run, and the next one tries again. Work already committed is kept: a coding run carries on from it, and a review picks up at the review. Editing the task's description starts it over.
 
-Each Claude run is a new session, so the task has to carry everything. If a coding run fails, devloop puts the task back and stops for that run (the build loop waits 30 minutes), which keeps usage limits from draining. After 2 failures it comments with the error and the run folder, sends it on Telegram, and leaves the task in MVP Backlog.
+**The journal.** `journal.db` in `/var/lib/devloop` (SQLite, beside `state.json`) holds two tables.
+- `runs`: one row per app, task and spec version, with the **stage** (`started`, `wip`, `coded`, `reviewed`, `pushed`, `pr`, `done`), the **commit SHA** of the task branch at that stage, the **PR number**, and what the next stage needs (Claude's result and the review rounds so far). A review round is saved as it finishes. A usage limit, a crash and a failed push all resume from the same row.
+- `effects`: the comments and fix tasks devloop writes, and your Telegram answers. Each is marked pending, written, then marked done. After a crash, a step that was already done is skipped, and one that may have landed without being recorded is looked for on Todoist before it is written again. Feedback triage saves the plan Claude made, so a run that died halfway creates only the fix tasks that are missing and does not ask Claude again.
+
+Rows older than `keep_run_days` are deleted. To look: `python3 -c "import sqlite3; [print(r) for r in sqlite3.connect('/var/lib/devloop/journal.db').execute('select app,task,stage,commit_sha,pr_number,attempts,updated_at from runs order by updated_at desc limit 20')]"`. Deleting the file loses only resume points: tasks in In Progress go back to Ready and start over, and a comment can be posted a second time.
+
+Each Claude run is a new session, so the task has to carry everything. If a coding run fails, devloop puts the task back and stops for that run (the build loop waits 30 minutes), which keeps usage limits from draining. After 2 failures it comments with the error and the run folder, sends it on Telegram, and leaves the task in MVP Backlog. A failed coding run starts clean. A failure after the code was committed (a push, GitHub or Todoist error) keeps the journal, so the retry doesn't code it again.
 
 **Dependencies.** Refine writes `todoist:<id>` lines under `## Dependencies`, using ids it is shown for the other tasks on the board. A task is skipped while a dependency is still on the board and is neither in Live Production nor merged into `develop`.
 

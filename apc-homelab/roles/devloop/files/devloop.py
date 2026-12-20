@@ -13,6 +13,9 @@ systemd starts one mode at a time (devloop@<mode>.service):
 
 The passes, for each app in apps.toml (a Todoist project and the GitHub repo its work goes into):
 
+  recover    tasks left in In Progress by a run that died. journal.db says how far each got
+             (stage, commit SHA, PR number): adopt its PR, carry on from the commit, or put it
+             back in Ready with a comment that says why.
   sync       tasks in Review. PR closed without merging -> back to MVP Backlog with a
              comment. PR merged into develop -> a comment, and the task stays in Review
              until develop reaches main, then it moves to Live Production.
@@ -44,6 +47,11 @@ model through Ollama; when that fails, Claude does it.
 A Claude usage limit is not a failure: the task goes back where it was, and the next
 run carries on from the commits already made.
 
+journal.db (SQLite, next to state.json) is how that works for every interruption, not just
+usage limits. An implement writes its stage as it goes, keyed by app, task and spec version
+(a new description is a new version). The comments and tasks devloop writes go through the
+same journal, so a run that dies and repeats a step does not post twice.
+
 Standard library only. Python 3.11+ (tomllib).
 """
 
@@ -60,6 +68,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -337,6 +346,11 @@ class GitHub:
 
 # ---------------------------------------------------------------- Todoist
 
+def comment_body(mark: str, text: str) -> str:
+    """A comment as Todoist stores it. Also how a retry recognizes one it already posted."""
+    return f"{mark}\n{text}"[:15000]
+
+
 class Todoist:
     def __init__(self, token: str, api: str):
         self.token, self.api = token, api.rstrip("/")
@@ -368,11 +382,11 @@ class Todoist:
         return sorted((c for c in found if not c.get("is_deleted")), key=lambda c: c.get("posted_at") or "")
 
     def comment(self, task_id: str, text: str) -> None:
-        self.call("POST", "/comments", {"task_id": task_id, "content": f"{BOT}\n{text}"[:15000]})
+        self.call("POST", "/comments", {"task_id": task_id, "content": comment_body(BOT, text)})
 
     def reply(self, task_id: str, text: str) -> None:
         """Your answer from Telegram, posted as your comment (not devloop's), so the task wakes up."""
-        self.call("POST", "/comments", {"task_id": task_id, "content": f"{TG_MARK}\n{text}"[:15000]})
+        self.call("POST", "/comments", {"task_id": task_id, "content": comment_body(TG_MARK, text)})
 
     def set_description(self, task_id: str, text: str) -> None:
         self.call("POST", f"/tasks/{task_id}", {"description": text})
@@ -430,8 +444,8 @@ class Telegram:
 
 
 def parse_telegram(updates: list[dict], chat_id: int, user_id: int,
-                   asked: dict[str, str]) -> tuple[int, list[tuple[str, str]], list[str]]:
-    """Splits updates into (next offset, [(task id, answer)], [feedback notes]).
+                   asked: dict[str, str]) -> tuple[int, list[tuple[str, str, int]], list[tuple[str, int]]]:
+    """Splits updates into (next offset, [(task id, answer, update id)], [(feedback note, update id)]).
 
     A reply to one of devloop's questions is an answer for that task. Any other text is
     feedback. Messages from other chats or other people are dropped.
@@ -447,9 +461,9 @@ def parse_telegram(updates: list[dict], chat_id: int, user_id: int,
             continue
         replied = str((m.get("reply_to_message") or {}).get("message_id", ""))
         if replied and replied in asked:
-            answers.append((asked[replied], text))
+            answers.append((asked[replied], text, u["update_id"]))
         else:
-            feedback.append(text)
+            feedback.append((text, u["update_id"]))
     return offset, answers, feedback
 
 
@@ -642,8 +656,9 @@ class Git:
     def has_remote_branch(self, clone: Path, branch: str) -> bool:
         return self.succeeds("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", cwd=clone)
 
-    def has_local_branch(self, clone: Path, branch: str) -> bool:
-        return self.succeeds("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=clone)
+    def has_commit(self, clone: Path, sha: str, branch: str) -> bool:
+        """True when the local task branch still holds commit `sha` (the journal's saved progress)."""
+        return bool(sha) and self.succeeds("merge-base", "--is-ancestor", sha, f"refs/heads/{branch}", cwd=clone)
 
     def start_ref(self, clone: Path, story: Story) -> str:
         return f"origin/{story.base}" if self.has_remote_branch(clone, story.base) else f"origin/{story.default_branch}"
@@ -1285,18 +1300,6 @@ class State:
         if self.data.pop(key, None) is not None:
             self.save()
 
-    # Where a task was when a usage limit stopped it.
-    def resume(self, key: str) -> dict | None:
-        return self.data.get(key, {}).get("resume")
-
-    def set_resume(self, key: str, value: dict) -> None:
-        self.data.setdefault(key, {})["resume"] = value
-        self.save()
-
-    def drop_resume(self, key: str) -> None:
-        if self.data.get(key, {}).pop("resume", None) is not None:
-            self.save()
-
     # Tasks whose PR is merged into develop but not yet released. They count as done for dependencies.
     def is_merged(self, key: str) -> bool:
         return key in self.data.get("_merged", [])
@@ -1328,6 +1331,123 @@ class State:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, indent=2))
         tmp.replace(self.path)
+
+
+# ---------------------------------------------------------------- journal
+
+# How far an implement got. A task moves to In Progress before any of this, so the journal is what
+# says whether a task found there has a PR, a commit to carry on from, or nothing.
+STAGES = ("started", "wip", "coded", "reviewed", "pushed", "pr", "done")
+
+
+def spec_of(body: str) -> str:
+    """A task's spec version. A new description is a new version, so earlier progress is not reused."""
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+@dataclasses.dataclass
+class Run:
+    stage: str = "started"
+    commit_sha: str = ""     # the task branch's HEAD when the stage was reached
+    pr_number: int = 0
+    attempts: int = 0
+    detail: dict = dataclasses.field(default_factory=dict)   # what the next stage needs: result, rounds
+
+    def reached(self, stage: str) -> bool:
+        return STAGES.index(self.stage) >= STAGES.index(stage)
+
+
+class Journal:
+    """journal.db: what each implement got to, and which outside writes already happened.
+
+    runs     one row per (app, task, spec version): stage, commit SHA, PR number. A run that
+             dies leaves its row, and the next one carries on from it.
+    effects  a comment or task devloop writes once. The row is 'pending' before the write and
+             'done' after it, so a repeat after a crash skips it, or checks the outside world
+             when the crash came between the two.
+
+    One devloop runs at a time (the lock file), so plain SQLite is enough. synchronous=FULL
+    because the point is to survive a crash or a power cut.
+    """
+
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS runs (
+        app TEXT NOT NULL, task TEXT NOT NULL, spec TEXT NOT NULL,
+        stage TEXT NOT NULL, commit_sha TEXT NOT NULL DEFAULT '', pr_number INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL,
+        PRIMARY KEY (app, task, spec));
+    CREATE TABLE IF NOT EXISTS effects (
+        app TEXT NOT NULL, key TEXT NOT NULL, status TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL, PRIMARY KEY (app, key));
+    """
+
+    def __init__(self, path: Path | str):
+        self.db = sqlite3.connect(str(path), isolation_level=None)    # each statement commits itself
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript(self.SCHEMA)
+
+    @staticmethod
+    def now() -> str:
+        return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+    def get(self, app: str, task: str, spec: str) -> Run | None:
+        row = self.db.execute("SELECT stage, commit_sha, pr_number, attempts, detail FROM runs "
+                              "WHERE app=? AND task=? AND spec=?", (app, task, spec)).fetchone()
+        return Run(row[0], row[1], row[2], row[3], json.loads(row[4])) if row else None
+
+    def attempts(self, app: str, task: str, spec: str) -> int:
+        run = self.get(app, task, spec)
+        return run.attempts if run else 0
+
+    def begin(self, app: str, task: str, spec: str) -> Run:
+        """Start or continue an implement. A finished run starts over; any other keeps its progress."""
+        self.db.execute(
+            "INSERT INTO runs (app, task, spec, stage, attempts, updated_at) VALUES (?, ?, ?, 'started', 1, ?) "
+            "ON CONFLICT (app, task, spec) DO UPDATE SET updated_at = excluded.updated_at, "
+            "attempts = CASE WHEN stage = 'done' THEN 1 ELSE attempts + 1 END, "
+            "commit_sha = CASE WHEN stage = 'done' THEN '' ELSE commit_sha END, "
+            "pr_number = CASE WHEN stage = 'done' THEN 0 ELSE pr_number END, "
+            "detail = CASE WHEN stage = 'done' THEN '{}' ELSE detail END, "
+            "stage = CASE WHEN stage = 'done' THEN 'started' ELSE stage END",
+            (app, task, spec, self.now()))
+        return self.get(app, task, spec)
+
+    def advance(self, app: str, task: str, spec: str, stage: str | None = None, sha: str | None = None,
+                pr: int | None = None, **detail) -> None:
+        run = self.get(app, task, spec)
+        if run is None:
+            return
+        self.db.execute("UPDATE runs SET stage=?, commit_sha=?, pr_number=?, detail=?, updated_at=? "
+                        "WHERE app=? AND task=? AND spec=?",
+                        (stage or run.stage, sha if sha is not None else run.commit_sha,
+                         pr if pr is not None else run.pr_number, json.dumps({**run.detail, **detail}),
+                         self.now(), app, task, spec))
+
+    def reset(self, app: str, task: str, spec: str) -> None:
+        """Forget the progress (keeps the attempt count): the work has to start again."""
+        self.db.execute("UPDATE runs SET stage='started', commit_sha='', pr_number=0, detail='{}', "
+                        "updated_at=? WHERE app=? AND task=? AND spec=?", (self.now(), app, task, spec))
+
+    def once(self, app: str, key: str, do, seen=None) -> str:
+        """Run do() once for this key, ever. do() returns a short reference (an id) that is kept,
+        and returned again on every later call. If an earlier call died between the write and the
+        record, seen() looks for the write in the outside world (it returns the reference, or '')."""
+        row = self.db.execute("SELECT status, ref FROM effects WHERE app=? AND key=?", (app, key)).fetchone()
+        if row and row[0] == "done":
+            return row[1]
+        ref = seen() if (row and seen) else ""
+        if not ref:
+            self.db.execute("INSERT INTO effects (app, key, status, updated_at) VALUES (?, ?, 'pending', ?) "
+                            "ON CONFLICT (app, key) DO NOTHING", (app, key, self.now()))
+            ref = do() or ""
+        self.db.execute("UPDATE effects SET status='done', ref=?, updated_at=? WHERE app=? AND key=?",
+                        (ref, self.now(), app, key))
+        return ref
+
+    def prune(self, days: int) -> None:
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat(timespec="seconds")
+        for table in ("runs", "effects"):
+            self.db.execute(f"DELETE FROM {table} WHERE updated_at < ?", (cutoff,))
 
 
 # ---------------------------------------------------------------- one app
@@ -1450,9 +1570,11 @@ class Devloop:
     """The passes for one app: a Todoist project and its repo."""
 
     def __init__(self, cfg: Config, td: Todoist, gh: GitHub, git: Git, dry_run: bool,
-                 state: State, tg: Telegram | None = None, label: str = ""):
+                 state: State, tg: Telegram | None = None, label: str = "",
+                 journal: Journal | None = None):
         self.cfg, self.td, self.gh, self.git, self.dry = cfg, td, gh, git, dry_run
         self.state, self.tg = state, tg
+        self.journal = journal or Journal(":memory:")
         self.label = label or cfg.raw.get("name") or cfg.repo
         self.default_branch = gh.default_branch(cfg.repo)
         self.board = Board(td, cfg, self.default_branch)
@@ -1511,15 +1633,37 @@ class Devloop:
                 asked[str(msg_id)] = s.task_id
             self.state.put("asked", dict(list(asked.items())[-200:]))
 
-    def needs_you(self, s: Story, text: str) -> None:
+    def say(self, s: Story, key: str, text: str) -> None:
+        """A comment on the task, posted once per key even when a run dies and does it again."""
+        body = comment_body(BOT, text)
+        self.journal.once(
+            self.label, f"{s.task_id}:{key}",
+            lambda: self.td.comment(s.task_id, text) or "1",
+            seen=lambda: "1" if any((c.get("content") or "").strip() == body.strip()
+                                    for c in self.td.comments(s.task_id)) else "")
+
+    def needs_you(self, s: Story, text: str, key: str = "") -> None:
         """Comment and put the task back in the backlog column, where you look for it."""
-        self.td.comment(s.task_id, text)
+        if key:
+            self.say(s, key, text)
+        else:
+            self.td.comment(s.task_id, text)
         self.board.move(s, "backlog")
 
-    def failed(self, s: Story, mode: str, revert_to: str, reason: str, run_dir: Path) -> None:
+    def record(self, s: Story, wt: Path | None = None, stage: str | None = None, pr: int | None = None,
+               **detail) -> None:
+        """Journal where this implement has got to. With wt, also the commit the branch is at."""
+        sha = (self.head(wt) or None) if wt else None
+        self.journal.advance(self.label, s.task_id, spec_of(s.body), stage, sha, pr, **detail)
+
+    def failed(self, s: Story, mode: str, revert_to: str, reason: str, run_dir: Path,
+               keep_work: bool = False) -> None:
+        """keep_work: the code is written and committed, and what failed was a push or an API call,
+        so the retry carries on from the journal. Otherwise it starts clean."""
         count = self.state.fail(s.key)
         log(f"  {mode} failed ({count}/{self.cfg.max_failures}): {reason}")
-        self.state.drop_resume(s.key)     # after a real failure, start clean
+        if not keep_work or count >= self.cfg.max_failures:
+            self.journal.reset(self.label, s.task_id, spec_of(s.body))
         self.state.note("failed", f"{self.label}: {s.title} ({mode}): {reason[:200]}")
         self.stop = True
         if count >= self.cfg.max_failures:
@@ -1542,7 +1686,7 @@ class Devloop:
             sizes = [x.upper() for x in self.cfg.local_implement_sizes]
             if s is None or spec_size(s.body).upper() not in sizes:
                 return False
-            if self.state.failures(s.key) > 0 or self.state.resume(s.key):
+            if self.state.failures(s.key) > 0 or self.journal.attempts(self.label, s.task_id, spec_of(s.body)) > 1:
                 return False        # the local try failed or was cut off; Claude takes over
         elif mode not in self.cfg.local_modes:
             return False
@@ -1589,9 +1733,10 @@ class Devloop:
             elif pr["state"] == "closed":
                 log(f"{s.key}: PR #{pr['number']} closed without merging -> MVP Backlog")
                 if not self.dry:
+                    self.record(s, stage="done")
                     self.needs_you(s, f"#{pr['number']} was closed without merging. Reply with what "
                                       f"should change and I will refine this task again, or move it "
-                                      f"to Ready to have me implement it as it is.")
+                                      f"to Ready to have me implement it as it is.", key=f"closed:{pr['number']}")
 
     def sync_merged(self, s: Story, pr: dict) -> None:
         into = pr["base"]["ref"]
@@ -1600,28 +1745,76 @@ class Devloop:
         if released:
             log(f"{s.key}: PR #{pr['number']} is on {s.default_branch} -> Live Production")
             if not self.dry:
-                self.td.comment(s.task_id, f"Released: #{pr['number']} is on `{s.default_branch}`.")
+                self.say(s, f"released:{pr['number']}", f"Released: #{pr['number']} is on `{s.default_branch}`.")
                 self.board.move(s, "live")
                 self.state.unmark_merged(s.key)
                 self.state.note("released", f"{self.label}: {s.title}")
         elif not self.state.is_merged(s.key):
             log(f"{s.key}: PR #{pr['number']} merged into {into}, waiting for a release")
             if not self.dry:
-                self.td.comment(s.task_id, f"Merged into `{into}` by #{pr['number']}. This task moves to "
-                                           f"Live Production once `{into}` is merged into `{s.default_branch}`.")
+                self.say(s, f"merged:{pr['number']}",
+                         f"Merged into `{into}` by #{pr['number']}. This task moves to "
+                         f"Live Production once `{into}` is merged into `{s.default_branch}`.")
                 self.state.mark_merged(s.key)
                 self.state.note("merged", f"{self.label}: {s.title} into {into}")
 
     # ------------------------------------------------------------ feedback triage
 
     def triage(self) -> None:
-        """Your Telegram feedback for this app -> fix tasks, which run before the others."""
-        mine = [q for q in self.state.get("feedback", []) if q.get("app") == self.label]
+        """Your Telegram feedback for this app -> fix tasks, which run before the others.
+
+        The notes are claimed as a batch first, and the plan Claude makes and every task it creates
+        go in the journal. A run that dies halfway is picked up by the next one with the same batch:
+        no second Claude run, and the tasks already made are not made again."""
+        queue = self.state.get("feedback", [])
+        mine = [q for q in queue if q.get("app") == self.label]
         if not mine or self.stop:
             return
+        batch = next((q["batch"] for q in mine if q.get("batch")), "")
+        if batch:
+            mine = [q for q in mine if q.get("batch") == batch]    # an unfinished batch goes first
         log(f"triage: {len(mine)} feedback note(s)")
         if self.dry:
             return
+        if not batch:
+            batch = hashlib.sha256("\n".join(sorted(q["at"] for q in mine)).encode()).hexdigest()[:16]
+            for q in mine:
+                q["batch"] = batch
+            self.state.put("feedback", queue)
+        try:
+            plan = json.loads(self.journal.once(self.label, f"fb:{batch}:plan",
+                                                lambda: json.dumps(self.triage_plan(mine))))
+            made, first = [], self.state.get("feedback_tasks", [])
+            notes = "\n".join(f"- {q['text']}" for q in mine)
+            for i, t in enumerate(plan["tasks"]):
+                key = "ready" if t["ready"] else "backlog"
+                title, desc = t["title"], compose_body(t["body"][:MAX_DESC // 2], f"Feedback sent on Telegram:\n{notes}")
+                task_id = self.journal.once(
+                    self.label, f"fb:{batch}:task{i}",
+                    lambda: str(self.td.add_task(self.cfg.todoist_project_id, self.board.ids[key], title, desc)["id"]),
+                    seen=lambda: next((str(x["id"]) for x in self.td.tasks(self.cfg.todoist_project_id)
+                                       if x.get("content") == title and x.get("description") == desc), ""))
+                if task_id not in first:
+                    first.append(task_id)
+                made.append(f"{title} ({self.cfg.sections[key]})")
+                self.state.note("feedback_task", f"{self.label}: {title}")
+            self.state.put("feedback_tasks", first[-200:])
+            self.state.put("feedback", [q for q in self.state.get("feedback", []) if q.get("batch") != batch])
+            log(f"  {len(made)} fix task(s): {plan.get('summary', '')}")
+            if made:
+                self.notify(f"[{self.label}] Your feedback is now {len(made)} fix task(s), "
+                            f"which run first:\n" + "\n".join(f"- {m}" for m in made))
+            self.load()          # so refine and implement see the new tasks in this cycle
+        except UsageLimit as e:
+            self.stop = True
+            log(f"  usage limit, triage waits for the next run: {e}")
+        except (ClaudeFailed, RuntimeError, ApiError, OSError) as e:
+            self.stop = True
+            log(f"  triage failed, the feedback stays queued: {e}")
+            self.state.note("failed", f"{self.label}: feedback triage: {str(e)[:200]}")
+
+    def triage_plan(self, mine: list[dict]) -> dict:
+        """The read-only Claude run: your notes -> {"summary", "tasks": [{title, body, ready}]}."""
         s = Story(task_id="feedback", section="", title="feedback", body="", added_by="",
                   repo=self.cfg.repo, default_branch=self.default_branch, base=self.cfg.base_branch)
         run_dir = self.run_dir(s, "triage")
@@ -1634,34 +1827,12 @@ class Devloop:
                 feedback="\n\n".join(f"- {q['text']}" for q in mine),
                 outline=self.board.outline(""), result=run_dir / "result.json")
             result = self.claude("triage", wt, prompt, run_dir, local=self.use_local("triage"))
-            made, first = [], self.state.get("feedback_tasks", [])
+            tasks = []
             for t in result["tasks"][:10]:
                 title, body = str(t.get("title", "")).strip()[:200], str(t.get("body", "")).strip()
-                if not title or not body:
-                    continue
-                notes = "\n".join(f"- {q['text']}" for q in mine)
-                desc = compose_body(body[:MAX_DESC // 2], f"Feedback sent on Telegram:\n{notes}")
-                key = "ready" if t.get("ready") else "backlog"
-                task = self.td.add_task(self.cfg.todoist_project_id, self.board.ids[key], title, desc)
-                first.append(str(task["id"]))
-                made.append(f"{title} ({self.cfg.sections[key]})")
-                self.state.note("feedback_task", f"{self.label}: {title}")
-            self.state.put("feedback_tasks", first[-200:])
-            done = {(q["at"], q["text"]) for q in mine}
-            self.state.put("feedback", [q for q in self.state.get("feedback", [])
-                                        if (q.get("at"), q.get("text")) not in done])
-            log(f"  {len(made)} fix task(s): {result.get('summary', '')}")
-            if made:
-                self.notify(f"[{self.label}] Your feedback is now {len(made)} fix task(s), "
-                            f"which run first:\n" + "\n".join(f"- {m}" for m in made))
-            self.load()          # so refine and implement see the new tasks in this cycle
-        except UsageLimit as e:
-            self.stop = True
-            log(f"  usage limit, triage waits for the next run: {e}")
-        except (ClaudeFailed, RuntimeError, ApiError, OSError) as e:
-            self.stop = True
-            log(f"  triage failed, the feedback stays queued: {e}")
-            self.state.note("failed", f"{self.label}: feedback triage: {str(e)[:200]}")
+                if title and body:
+                    tasks.append({"title": title, "body": body, "ready": bool(t.get("ready"))})
+            return {"summary": result.get("summary", ""), "tasks": tasks}
         finally:
             if clone and wt:
                 self.git.remove_worktree(clone, wt)
@@ -1741,6 +1912,8 @@ class Devloop:
             if blockers:
                 log(f"{s.key}: Ready but blocked by {', '.join(blockers)}")
                 continue
+            if self.adopt_open_pr(s):
+                continue
             log(f"{s.key}: implement '{s.title}' -> PR into {s.base}")
             done += 1
             if self.dry:
@@ -1818,7 +1991,7 @@ class Devloop:
                 entry["outcome"] = "changes" if blocking else "approve"
             log(f"  review round {n} ({', '.join(passes)}): {entry['outcome']}, "
                 f"{len(entry['findings'])} finding(s)")
-            rounds.append(entry)
+            self.close_round(s, wt, rounds, entry)
             if entry["outcome"] != "changes":
                 if entry["outcome"] == "incomplete":
                     self.stop = True         # Claude is failing; leave the rest of the queue for later
@@ -1838,8 +2011,10 @@ class Devloop:
                 entry["fix_notes"] = fix.get("notes", "")
                 entry["fixed"] = self.commit_if_changed(wt, fix.get("commit_message") or "fix: address review", s)
                 log(f"  fix round {n}: {'committed' if entry['fixed'] else 'no changes'}")
+                self.record(s, wt, rounds=rounds)        # the round now says what the fix did, at the new commit
             except (ClaudeFailed, RuntimeError, OSError) as e:
                 entry["fix_error"] = str(e)
+                self.record(s, wt, rounds=rounds)
                 self.stop = True
                 log(f"  fix round {n} failed: {e}")
                 self.discard_changes(wt)
@@ -1856,6 +2031,7 @@ class Devloop:
         passes = review_passes_for(self.cfg.review_passes, self.branch_paths(wt, s))
         review_ok, review = review_verdict(rounds, sha, passes)
         self.git.push(clone, s.branch)
+        self.record(s, stage="pushed", passes=passes)
         verify = verification_section(review, review_ok, sha, self.cfg.required_checks)
         pr = self.gh.find_pr(s.repo, s.branch)
         if pr is None or pr["state"] != "open":
@@ -1866,6 +2042,14 @@ class Devloop:
         else:                         # a PR from an earlier try: back to draft until verified again
             self.gh.set_draft(pr, True)
             self.gh.comment_pr(s.repo, pr["number"], f"{review_section(rounds)}\n\n{verify}")
+        self.record(s, stage="pr", pr=pr["number"])
+        self.hand_over(s, pr, sha, rounds, passes, local)
+
+    def hand_over(self, s: Story, pr: dict, sha: str, rounds: list[dict], passes: list[str],
+                  local: bool = False) -> None:
+        """The draft PR is open: move the task to Review and start its verification, or block it.
+        Every step can be repeated, so a run that died partway (or recovery finding the PR) calls this."""
+        review_ok, review = review_verdict(rounds, sha, passes)
         found = sum(len(r.get("findings", [])) for r in rounds)
         self.board.move(s, "review")
         self.state.clear(s.key)
@@ -1874,16 +2058,29 @@ class Devloop:
         pushed = (pr.get("head") or {}).get("sha", sha)
         if pushed != sha:
             self.block(s, pr, f"the PR is at `{pushed[:12]}`, not the commit devloop reviewed (`{sha[:12]}`)")
-            return
-        if not review_ok:
+        elif not review_ok:
             self.block(s, pr, f"the automated review is {review}")
-            return
-        verifying = self.state.get("verify", {})
-        verifying[s.key] = {"pr": pr["number"], "sha": sha, "since": time.time()}
-        self.state.put("verify", verifying)
-        self.td.comment(s.task_id, f"Opened {pr['html_url']} into `{s.base}` as a draft. Automated review: "
-                                   f"{len(rounds)} round(s), {found} finding(s), {review}. It becomes ready "
-                                   f"for your review when CI passes on `{sha[:12]}`.")
+        else:
+            verifying = self.state.get("verify", {})
+            verifying[s.key] = {"pr": pr["number"], "sha": sha, "since": time.time()}
+            self.state.put("verify", verifying)
+            self.say(s, f"pr:{pr['number']}",
+                     f"Opened {pr['html_url']} into `{s.base}` as a draft. Automated review: "
+                     f"{len(rounds)} round(s), {found} finding(s), {review}. It becomes ready "
+                     f"for your review when CI passes on `{sha[:12]}`.")
+        self.record(s, stage="done", pr=pr["number"])
+
+    def adopt_pr(self, s: Story, pr: dict, run: Run | None) -> None:
+        """A PR a dead run opened. The journal says which commit it reviewed, so the hand-over can finish.
+        Without that record nobody can vouch for the review, so the PR stays a draft and is blocked."""
+        if run and run.reached("pushed") and run.commit_sha and "passes" in run.detail:
+            self.hand_over(s, pr, run.commit_sha, run.detail.get("rounds", []), run.detail["passes"])
+        else:
+            self.board.move(s, "review")
+            self.state.clear(s.key)
+            self.block(s, pr, "a devloop run was interrupted after it opened this PR, and there is no record "
+                              "of which commit was reviewed")
+            self.record(s, stage="done", pr=pr["number"])
 
     def block(self, s: Story, pr: dict, reason: str) -> None:
         """Keep the PR a draft, label it, and say why, on the PR, the task and Telegram."""
@@ -1899,7 +2096,7 @@ class Devloop:
             self.gh.comment_pr(s.repo, pr["number"], text)
         except (ApiError, OSError) as e:      # still tell you on Todoist and Telegram
             log(f"  could not mark #{pr['number']} blocked on GitHub: {e}")
-        self.td.comment(s.task_id, f"{pr['html_url']} is blocked: {reason}. It stays a draft.")
+        self.say(s, f"blocked:{pr['number']}", f"{pr['html_url']} is blocked: {reason}. It stays a draft.")
         self.state.note("blocked", f"{self.label}: {s.title} {pr['html_url']}: {reason[:200]}")
         self.notify(f"[{self.label}] {s.title}\nPR blocked: {reason[:300]}\n{pr['html_url']}")
 
@@ -1928,7 +2125,8 @@ class Devloop:
             self.gh.set_draft(pr, False)
             self.gh.comment_pr(s.repo, pr["number"], f"Verified `{head}`: the automated review approved "
                                                      f"it and CI passed ({names}). Ready for your review.")
-            self.td.comment(s.task_id, f"{pr['html_url']} is ready for your review: CI passed on `{head[:12]}`.")
+            self.say(s, f"ready:{pr['number']}:{head[:12]}",
+                     f"{pr['html_url']} is ready for your review: CI passed on `{head[:12]}`.")
             self.state.note("verified", f"{self.label}: {s.title} {pr['html_url']}")
             self.notify(f"[{self.label}] {s.title}\nReady for your review: CI passed.\n{pr['html_url']}")
         elif state == "failed":
@@ -1937,50 +2135,55 @@ class Devloop:
             what = "still running" if state == "pending" else "never reported"
             self.block(s, pr, f"CI {what} after {int(waited)} minutes on `{head[:12]}`: {names}")
 
-    def pause(self, s: Story, spec: str, clone: Path | None, wt: Path | None,
-              result: dict | None, rounds: list[dict]) -> None:
-        """A usage limit stopped an implement. Keep what is done and put the task back in Ready."""
+    def close_round(self, s: Story, wt: Path, rounds: list[dict], entry: dict) -> None:
+        """A review round is over. Journal it, with the commit it ended at, so a restart picks up here."""
+        rounds.append(entry)
+        self.record(s, wt, rounds=rounds)
+
+    def pause(self, s: Story, clone: Path | None, wt: Path | None, coded: bool) -> None:
+        """A usage limit stopped an implement. The journal already holds everything from `coded` on
+        (each review round is checkpointed), so only a coding run cut off midway needs saving."""
         self.stop = True
         self.state.note("limit", f"{self.label}: {s.title} paused by a usage limit")
-        if wt and result:           # the code is written and committed; only the review is left
-            self.state.set_resume(s.key, {"stage": "review", "spec": spec, "result": result, "rounds": rounds})
-        elif wt:                    # cut off while writing: commit what there is and carry on from it
+        if wt and not coded:        # cut off while writing: commit what there is and carry on from it
             try:
                 self.commit_if_changed(wt, "wip: interrupted by a usage limit", s)
                 if self.git.has_commits(clone, s):
-                    self.state.set_resume(s.key, {"stage": "implement", "spec": spec})
+                    self.record(s, wt, "wip")
             except (ClaudeFailed, RuntimeError, OSError) as e:
-                self.state.drop_resume(s.key)
+                self.journal.reset(self.label, s.task_id, spec_of(s.body))
                 log(f"  could not keep the partial work: {e}")
         self.board.move(s, "ready")
 
     def implement_one(self, s: Story) -> None:
+        """One task, stage by stage. Every stage is written to the journal as it is reached, so a run
+        that dies anywhere (power cut, systemd timeout, an API error) is picked up where it stopped."""
+        run = self.journal.begin(self.label, s.task_id, spec_of(s.body))
         self.board.move(s, "working")
         run_dir = self.run_dir(s, "implement")
         clone = wt = result = None
         rounds: list[dict] = []
-        spec = hashlib.sha256(s.body.encode()).hexdigest()
         local = False
         try:
             clone = self.git.sync(s.repo)
             self.git.ensure_base(clone, s)
-            saved = self.state.resume(s.key)
-            if saved and (saved["spec"] != spec or not self.git.has_local_branch(clone, s.branch)):
-                self.state.drop_resume(s.key)     # the spec changed, or the branch is gone
-                saved = None
-            wt = self.git.worktree(clone, s, "implement", resume=bool(saved))
-            if saved and saved["stage"] == "review":
-                result, rounds = saved["result"], saved["rounds"]
-                log("  resuming at the review")
+            if run.commit_sha and not self.git.has_commit(clone, run.commit_sha, s.branch):
+                log("  the saved commit is gone from the branch; starting over")
+                self.journal.reset(self.label, s.task_id, spec_of(s.body))
+                run = self.journal.get(self.label, s.task_id, spec_of(s.body))
+            wt = self.git.worktree(clone, s, "implement", resume=bool(run.commit_sha))
+            if run.reached("coded"):
+                result, rounds = run.detail["result"], run.detail["rounds"]
+                log(f"  resuming after '{run.stage}' at {run.commit_sha[:8]}")
             else:
                 prompt = IMPLEMENT_PROMPT.format(
                     repo=s.repo, branch=s.branch, base=s.base, title=s.title,
                     extra=self.cfg.extra_context, body=s.body,
                     comments=format_comments(self.td.comments(s.task_id), self.cfg.trusted_uids),
                     result=run_dir / "result.json")
-                if saved:
+                if run.stage == "wip":
                     log("  resuming the partial work")
-                    prompt += (f"\nAn earlier session was cut off by a usage limit. Its partial work is already "
+                    prompt += (f"\nAn earlier session was cut off. Its partial work is already "
                                f"committed on this branch (see `git log origin/{s.base}..HEAD`). Check it and "
                                f"finish what is missing.\n")
                 local = self.use_local("implement", s)
@@ -1988,24 +2191,87 @@ class Devloop:
                 if done["outcome"] == "needs_human":
                     self.ask(s, "implement", done["questions"])
                     self.state.clear(s.key)
+                    self.record(s, stage="done")
                     return
                 committed = self.commit_if_changed(wt, done.get("commit_message") or s.title, s)
-                if not committed and not (saved and self.git.has_commits(clone, s)):
+                if not committed and not (run.stage == "wip" and self.git.has_commits(clone, s)):
                     raise ClaudeFailed("Claude reported done but changed no files")
                 result = done
-            msg = (result.get("commit_message") or s.title)
-            self.review_and_fix(s, wt, rounds)
-            self.open_draft(s, clone, wt, result, msg, rounds, local)
+                self.record(s, wt, "coded", result=result, rounds=rounds)
+            if not run.reached("reviewed"):
+                self.review_and_fix(s, wt, rounds)
+                self.record(s, wt, "reviewed", rounds=rounds)
+            self.open_draft(s, clone, wt, result, result.get("commit_message") or s.title, rounds, local)
         except UsageLimit as e:
             log(f"  usage limit, resuming next run: {e}")
-            self.pause(s, spec, clone, wt, result, rounds)
+            self.pause(s, clone, wt, result is not None)
         except (ClaudeFailed, RuntimeError, ApiError, OSError) as e:
-            self.failed(s, "implement", "ready", str(e), run_dir)
+            self.failed(s, "implement", "ready", str(e), run_dir,
+                        keep_work=result is not None and not isinstance(e, ClaudeFailed))
             if local:
                 self.stop = False    # the local model failed; Claude gets the task on the next cycle
         finally:
             if clone and wt:
                 self.git.remove_worktree(clone, wt)
+
+    def adopt_open_pr(self, s: Story) -> bool:
+        """A Ready task whose PR is already open (a run died after opening it): move it on, don't code it again."""
+        pr = self.gh.find_pr(s.repo, s.branch)
+        if pr is None or pr["state"] != "open":
+            return False
+        log(f"{s.key}: PR #{pr['number']} is already open -> Review")
+        if not self.dry:
+            self.adopt_pr(s, pr, self.journal.get(self.label, s.task_id, spec_of(s.body)))
+        return True
+
+    # ------------------------------------------------------------ recover
+
+    def recover(self) -> None:
+        """A run that died leaves its task in In Progress, and nothing else looks there. For each one:
+        adopt its PR if there is one, carry on from the commit the journal knows, or put it back in
+        Ready and say why. Nothing is done twice: comments and journal rows are keyed."""
+        for s in self.in_section("review"):     # died after the PR opened, but after the task moved too
+            run = self.journal.get(self.label, s.task_id, spec_of(s.body))
+            if run and run.stage == "pr":
+                pr = self.gh.find_pr(s.repo, s.branch)
+                if pr and pr["state"] == "open":
+                    log(f"{s.key}: PR #{pr['number']} was never handed over; finishing it")
+                    if not self.dry:
+                        self.adopt_pr(s, pr, run)
+                        self.state.note("recovered", f"{self.label}: {s.title} (finished the hand-over of #{pr['number']})")
+        for s in self.in_section("working"):
+            spec = spec_of(s.body)
+            run = self.journal.get(self.label, s.task_id, spec)
+            if run and run.stage == "done":
+                run = None
+            pr = self.gh.find_pr(s.repo, s.branch)
+            # An open PR is ours to adopt. A closed or merged one only when the journal says this run
+            # opened it (stage 'pr'); an old PR from an earlier round is not this run's.
+            if pr and (pr["state"] == "open" or (run and run.stage == "pr" and run.pr_number == pr["number"])):
+                log(f"{s.key}: left in {self.cfg.sections['working']} with PR #{pr['number']} -> Review")
+                if not self.dry:
+                    self.adopt_pr(s, pr, run)
+                    self.state.note("recovered", f"{self.label}: {s.title} (adopted #{pr['number']})")
+                continue
+            if run and run.commit_sha and self.git.has_commit(self.git.sync(s.repo), run.commit_sha, s.branch):
+                what = f"carried on from {run.commit_sha[:8]}"
+                reason = (f"I was interrupted after the `{run.stage}` stage. The commit `{run.commit_sha[:8]}` is "
+                          f"still on `{s.branch}`, so I will carry on from it instead of starting over.")
+            else:
+                if run and run.commit_sha:
+                    what = "saved commit gone, starting over"
+                    reason = ("I was interrupted, and the commit I saved is no longer on the branch, "
+                              "so I will start this task again.")
+                else:
+                    what = "no saved work, starting over"
+                    reason = "I was interrupted before I saved any work I can reuse, so I will start this task again."
+                if run and not self.dry:
+                    self.journal.reset(self.label, s.task_id, spec)
+            log(f"{s.key}: left in {self.cfg.sections['working']} -> {self.cfg.sections['ready']}: {reason}")
+            if not self.dry:
+                self.say(s, f"recover:{spec[:12]}:{run.attempts if run else 0}", reason)
+                self.board.move(s, "ready")
+                self.state.note("recovered", f"{self.label}: {s.title} ({what})")
 
     # ------------------------------------------------------------ summary
 
@@ -2033,8 +2299,10 @@ class Devloop:
 
 class Runner:
     def __init__(self, config_path: Path, apps: list[dict], base: Config, state: State,
-                 td_token: str, gh_token: str, tg: Telegram | None, dry_run: bool):
+                 td_token: str, gh_token: str, tg: Telegram | None, dry_run: bool,
+                 journal: Journal | None = None):
         self.config_path, self.apps, self.base, self.state = config_path, apps, base, state
+        self.journal = journal or Journal(":memory:")
         self.td_token, self.gh_token, self.tg, self.dry = td_token, gh_token, tg, dry_run
         self.labels = [a.get("name") or a.get("repo") or "app" for a in apps]
         self.failed = 0
@@ -2048,7 +2316,8 @@ class Runner:
                     cfg = Config.load(self.config_path, entry)
                     self._loops.append(Devloop(cfg, Todoist(self.td_token, cfg.todoist_api_url),
                                                GitHub(self.gh_token, cfg.github_api_url),
-                                               Git(cfg, self.gh_token), self.dry, self.state, self.tg, label))
+                                               Git(cfg, self.gh_token), self.dry, self.state, self.tg, label,
+                                               self.journal))
                 except SystemExit as e:     # a bad entry must not block the other apps
                     log(f"devloop: {label}: {e.code}")
                     self.failed += 1
@@ -2078,9 +2347,13 @@ class Runner:
         offset, answers, feedback = parse_telegram(updates, self.tg.chat_id, self.tg.user_id,
                                                     self.state.get("asked", {}))
         td = Todoist(self.td_token, self.base.todoist_api_url)
-        for task_id, text in answers:
+        for task_id, text, uid in answers:
             try:
-                td.reply(task_id, text)
+                # Once per Telegram message: a crash before the offset below is saved re-reads it.
+                self.journal.once("telegram", f"answer:{uid}", lambda: td.reply(task_id, text) or "1",
+                                  seen=lambda: "1" if any((c.get("content") or "").strip() ==
+                                                          comment_body(TG_MARK, text).strip()
+                                                          for c in td.comments(task_id)) else "")
             except (ApiError, OSError) as e:
                 log(f"telegram: answer for todoist:{task_id} not posted: {e}")
                 self.notify("I couldn't post that answer on the task (was it deleted?). Reply on Todoist instead.")
@@ -2090,10 +2363,12 @@ class Runner:
         if feedback:
             queue, unrouted = self.state.get("feedback", []), []
             now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-            for i, text in enumerate(feedback):
+            for i, (text, uid) in enumerate(feedback):
+                if any(q.get("uid") == uid for q in queue):
+                    continue                      # read before, and the offset was not saved
                 app, note = route_feedback(text, self.labels)
                 if app:
-                    queue.append({"at": f"{now}#{i}", "app": app, "text": note})
+                    queue.append({"at": f"{now}#{i}", "app": app, "text": note, "uid": uid})
                 else:
                     unrouted.append(text)
             self.state.put("feedback", queue)
@@ -2113,6 +2388,7 @@ class Runner:
             log(f"== {loop.label}")
             try:
                 loop.load()
+                loop.recover()
                 log("board: " + loop.counts())
                 loop.sync_reviews()
                 if triage:
@@ -2137,6 +2413,7 @@ class Runner:
     def prune_runs(self) -> None:
         if self.dry:
             return
+        self.journal.prune(self.base.keep_run_days)
         runs = Path(self.base.workdir) / "runs"
         if not runs.is_dir():
             return
@@ -2219,6 +2496,7 @@ class Runner:
         section("Fix tasks from your feedback", by_kind.get("feedback_task", []))
         section("Waiting on you", waiting)
         section("To review and test", to_test)
+        section("Recovered after an interruption", by_kind.get("recovered", []))
         section("Problems", by_kind.get("failed", []) + by_kind.get("limit", []))
         lines += boards
         lines += ["", "Reply to a question message to answer it. Any other message is feedback "
@@ -2272,7 +2550,7 @@ def main() -> int:
     if tg_token and base.telegram_chat_id and base.telegram_user_id:
         tg = Telegram(tg_token, base.telegram_chat_id, base.telegram_user_id)
     runner = Runner(Path(args.config), apps, base, State(workdir / "state.json"),
-                    td_token, gh_token, tg, args.dry_run)
+                    td_token, gh_token, tg, args.dry_run, Journal(workdir / "journal.db"))
     {"all": runner.run_all, "refine": runner.run_refine, "build": runner.run_build,
      "summary": runner.run_summary, "inbox": runner.run_inbox}[args.mode]()
     return 1 if runner.failed else 0
