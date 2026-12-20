@@ -224,7 +224,7 @@ class VaultReviewJobTest(unittest.TestCase):
         r = self.call("vault-review")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Note of the week: Resources/Gardens", r.stdout)
-        self.assertIn("Unlinked notes: 1 of 3", r.stdout)
+        self.assertNotIn("Unlinked", r.stdout)
         self.assertEqual(sorted(p.name for p in self.vault.rglob("*.md")), ["Gardens.md", "Lonely.md", "Soil.md"])
 
     def test_a_second_review_while_one_runs_is_refused(self):

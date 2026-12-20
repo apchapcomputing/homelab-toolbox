@@ -227,8 +227,7 @@ class EndToEndTest(VaultCase):
         self.assertIn("Note of the week: To Organize/Sourdough starter (links to 0 notes, linked from 0)", out)
         self.assertIn("Suggested links (by Claude):", out)
         self.assertIn("- Recipes/Sourdough bread: same starter", out)
-        self.assertIn("Unlinked notes: 2 of 4", out)
-        self.assertIn("- Recipes/Sourdough bread\n- To Organize/Sourdough starter", out)
+        self.assertNotIn("Unlinked", out)
 
         # Claude gets no tools and an unrelated note stays out of what it sees.
         args = self.args_file.read_text().splitlines()
@@ -261,19 +260,13 @@ class EndToEndTest(VaultCase):
                 self.assertEqual(code, 0)
                 self.assertIn("keyword match only", out)
 
-    def test_excluded_folders_stay_out_of_the_review(self):
-        self.note("Templates/T.md", "template")
-        code, out, _ = self.run_main("--exclude", "Templates")
-        self.assertEqual(code, 0)
-        self.assertIn("Unlinked notes: 2 of 4", out)
-
-    def test_long_orphan_list_is_cut_off(self):
-        for i in range(25):
-            self.note("Misc/Loose %02d.md" % i)
-        code, out, _ = self.run_main()
-        self.assertEqual(code, 0)
-        self.assertIn("Unlinked notes: 27 of 29", out)
-        self.assertIn("- and 17 more", out)
+    def test_excluded_folders_are_never_suggested(self):
+        self.note("Templates/Sourdough template.md", "---\ntags: [baking]\n---\nsourdough starter")
+        claude = self.fake_claude('{"links": []}')
+        self.assertEqual(self.run_main("--claude-bin", claude)[0], 0)
+        self.assertIn("Templates/Sourdough template.md", self.prompt_file.read_text())
+        self.assertEqual(self.run_main("--claude-bin", claude, "--exclude", "Templates")[0], 0)
+        self.assertNotIn("Templates/Sourdough template.md", self.prompt_file.read_text())
 
     def test_no_notes_in_the_folders_is_an_error(self):
         code, out, err = self.run_main("--folders", "Nowhere")

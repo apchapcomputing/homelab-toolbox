@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Weekly review of an Obsidian vault, run by `brain-run vault-review`.
 
-1. Find notes with no incoming and no outgoing links (plain code, no LLM).
+1. Build the link graph (plain code, no LLM), so notes that are already linked are not suggested.
 2. Pick one note from the chosen folders. It is the same note for a whole ISO week.
 3. Ask Claude, with no tools, which other notes that note should link to. Claude sees a
    shortlist built here and its answer is checked against that list.
@@ -40,7 +40,6 @@ STOPWORDS = frozenset(
 )
 SHORTLIST_SIZE = 30
 MAX_SUGGESTIONS = 5
-ORPHANS_IN_DIGEST = 10
 
 
 def log(message):
@@ -144,6 +143,7 @@ def build_graph(vault, notes):
 
 
 def find_orphans(notes, outgoing, incoming):
+    """Notes with no incoming and no outgoing links. Not part of the digest now; the link tests use it."""
     return [n for n in notes if not outgoing[n] and not incoming[n]]
 
 
@@ -316,7 +316,7 @@ def plain(path):
     return path[:-3]
 
 
-def render_digest(week, chosen, counts, suggestions, how, orphans, total):
+def render_digest(week, chosen, counts, suggestions, how):
     lines = [
         "Vault review " + week,
         "",
@@ -329,10 +329,6 @@ def render_digest(week, chosen, counts, suggestions, how, orphans, total):
             lines.append("- %s%s" % (plain(s["path"]), (": " + s["reason"]) if s["reason"] else ""))
     else:
         lines.append("- none matched well enough")
-    lines += ["", "Unlinked notes: %d of %d" % (len(orphans), total)]
-    lines += ["- " + plain(o) for o in orphans[:ORPHANS_IN_DIGEST]]
-    if len(orphans) > ORPHANS_IN_DIGEST:
-        lines.append("- and %d more" % (len(orphans) - ORPHANS_IN_DIGEST))
     return "\n".join(lines) + "\n"
 
 
@@ -362,13 +358,11 @@ def main(argv=None):
 
     notes = list_notes(vault, skip_top)
     outgoing, incoming = build_graph(vault, notes)
-    orphans = find_orphans(notes, outgoing, incoming)
 
     chosen = pick_note(notes, folders, week)
     if chosen is None:
         log("no notes found in: %s" % ", ".join(folders))
-        sys.stdout.write("Vault review %s\n\nNo notes found in %s.\nUnlinked notes: %d of %d\n"
-                         % (week, ", ".join(folders), len(orphans), len(notes)))
+        sys.stdout.write("Vault review %s\n\nNo notes found in %s.\n" % (week, ", ".join(folders)))
         return 3
 
     linked = outgoing[chosen] | incoming[chosen]
@@ -384,7 +378,7 @@ def main(argv=None):
             suggestions = [{"path": c["path"], "reason": ""} for c in candidates[:3]]
 
     counts = (len(outgoing[chosen]), len(incoming[chosen]))
-    sys.stdout.write(render_digest(week, chosen, counts, suggestions, how, orphans, len(notes)))
+    sys.stdout.write(render_digest(week, chosen, counts, suggestions, how))
     return 0
 
 
