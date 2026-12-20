@@ -1,0 +1,11 @@
+# Managed by Ansible (apc-homelab).
+[Unit]
+Description=Daily n8n backup
+
+[Timer]
+OnCalendar=*-*-* {{ n8n_backup_at }}:00
+# A backup missed because the Dell was off runs when it comes back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

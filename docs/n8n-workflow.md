@@ -65,6 +65,14 @@ Task text is only ever used to pull out a URL. The fetcher refuses private addre
 4. **Test.** Run it manually with one task in the project and watch the executions.
 5. **Activate** the workflow.
 
+## Backups and recovery
+
+The files in `apc-homelab/n8n-workflows/` are exports of the **live** instance, pulled with
+`apc-homelab/scripts/n8n-pull-backup.sh` after a secrets scan, so Git shows what is really running.
+Edits made in the n8n UI reach Git only through that pull; edits made to the files here reach n8n only
+through an import. The database backup, the encryption key and the restore test are in
+`apc-homelab/docs/n8n-recovery.md`.
+
 ## Known unknowns
 
 Not run against a live n8n or the Todoist API yet. The node settings follow n8n 2.x and

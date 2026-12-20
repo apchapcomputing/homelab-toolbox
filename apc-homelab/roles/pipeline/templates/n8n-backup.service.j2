@@ -1,0 +1,11 @@
+# Managed by Ansible (apc-homelab). Runs as the pipeline user's systemd (a user unit).
+[Unit]
+Description=Back up n8n: database dump and workflow exports
+
+[Service]
+Type=oneshot
+Environment=N8N_BACKUP_DIR={{ n8n_backup_dir }}
+Environment=N8N_BACKUP_KEEP={{ n8n_backup_keep }}
+ExecStart=/usr/local/bin/n8n-recovery backup
+TimeoutStartSec=3600
+Nice=10

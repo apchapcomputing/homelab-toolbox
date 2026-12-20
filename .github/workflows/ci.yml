@@ -33,6 +33,13 @@ jobs:
         # Needs git with SHA-256 support (2.29+) for the object-format test.
         run: python3 -m unittest discover -v -s apc-homelab/roles/devloop/tests
 
+      - name: n8n recovery tool unit tests
+        run: python3 -m unittest discover -v -s apc-homelab/roles/pipeline/tests
+
+      - name: n8n workflow files hold no secrets
+        # Credentials are references (an id and a name), never values. Prints where, never what.
+        run: python3 apc-homelab/roles/pipeline/files/n8n_recovery.py check apc-homelab/n8n-workflows
+
   ansible:
     name: Ansible (syntax, YAML, JSON)
     runs-on: ubuntu-24.04

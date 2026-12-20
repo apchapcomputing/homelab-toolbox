@@ -64,6 +64,8 @@ sudo tailscale up --hostname=rhel10-dell
 Then in the admin console, turn on MagicDNS and HTTPS certificates. Switch `inventory.ini` to the tailnet name.
 
 **Podman secrets (as the pipeline user)**
+
+🖥️ On the Dell
 ```bash
 sudo machinectl shell pipeline@
 openssl rand -hex 32 | tr -d '\n' | podman secret create postgres_password -
@@ -71,9 +73,9 @@ openssl rand -hex 32 | tr -d '\n' | podman secret create n8n_encryption_key -
 podman secret inspect --showsecret n8n_encryption_key   # save this in your password manager now
 exit
 ```
-Lose the encryption key and every credential saved in n8n is gone.
+Lose the encryption key and every credential saved in n8n is gone. The key is never in a backup, on purpose: the database dump is useless without it, and the dump is useless to a thief without it.
 
-If you are restoring an old n8n, create `n8n_encryption_key` from the old key instead of a new one.
+If you are restoring an old n8n, create `n8n_encryption_key` from the old key instead of a new one. Daily dumps, the weekly restore test, the workflow exports for Git, and the rebuild steps are in [docs/n8n-recovery.md](docs/n8n-recovery.md). Do not switch capture on until `n8n-recovery status` passes.
 
 **Start the pipeline**
 Set `start_pipeline: true` in `group_vars/all.yml` and re-run `--tags pipeline`. Then:

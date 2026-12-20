@@ -1,0 +1,10 @@
+# Managed by Ansible (apc-homelab).
+[Unit]
+Description=Weekly n8n restore test
+
+[Timer]
+OnCalendar={{ n8n_restore_test_at }}
+Persistent=true
+
+[Install]
+WantedBy=timers.target
