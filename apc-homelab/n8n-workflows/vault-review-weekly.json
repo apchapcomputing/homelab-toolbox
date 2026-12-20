@@ -8,7 +8,9 @@
             {
               "field": "weeks",
               "weeksInterval": 1,
-              "triggerAtDay": [5],
+              "triggerAtDay": [
+                5
+              ],
               "triggerAtHour": 8,
               "triggerAtMinute": 0
             }
@@ -18,7 +20,10 @@
       "name": "Every Friday 08:00",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [0, 0]
+      "position": [
+        0,
+        0
+      ]
     },
     {
       "parameters": {
@@ -28,7 +33,10 @@
       "name": "Vault review (SSH)",
       "type": "n8n-nodes-base.ssh",
       "typeVersion": 1,
-      "position": [220, 0],
+      "position": [
+        220,
+        0
+      ],
       "onError": "continueRegularOutput",
       "credentials": {
         "sshPrivateKey": {
@@ -39,12 +47,15 @@
     },
     {
       "parameters": {
-        "jsCode": "// The job prints a plain-text digest and exits 0. A non-zero exit (75: another review is running,\n// 3: no notes in the folders) or an SSH error still reaches you, so a silent Friday means n8n itself is down.\nconst r = $json;\nconst code = r.code === undefined ? null : Number(r.code);\nconst failed = Boolean(r.error) || (code !== null && code !== 0);\nlet text;\nif (failed) {\n  const detail = String(r.error?.message ?? r.error ?? r.stderr ?? '').replace(/\\s+/g, ' ').trim().slice(0, 300);\n  text = 'Vault review did not finish' + (code ? ' (exit ' + code + ')' : '') + (detail ? ': ' + detail : '.');\n  const partial = String(r.stdout ?? '').trim();\n  if (partial) text += '\\n\\n' + partial;\n} else {\n  text = String(r.stdout ?? '').trim() || 'Vault review ran but printed nothing.';\n}\nreturn { json: { text: text.slice(0, 3800), failed } };"
+        "jsCode": "// The job prints a plain-text digest and exits 0. A non-zero exit (75: another review is running,\n// 3: no notes in the folders) or an SSH error still reaches you, so a silent Friday means n8n itself is down.\nconst r = $json;\nconst code = r.code === undefined ? null : Number(r.code);\nconst failed = Boolean(r.error) || (code !== null && code !== 0);\nlet text;\nif (failed) {\n  const detail = String(r.error?.message ?? r.error ?? r.stderr ?? '').replace(/\\s+/g, ' ').trim().slice(0, 300);\n  text = 'Vault review did not finish' + (code ? ' (exit ' + code + ')' : '') + (detail ? ': ' + detail : '.');\n  const partial = String(r.stdout ?? '').trim();\n  if (partial) text += '\\n\\n' + partial;\n} else {\n  text = String(r.stdout ?? '').trim() || 'Vault review ran but printed nothing.';\n}\n// Telegram's HTML mode needs these three characters escaped, and note titles can hold them.\nconst esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nreturn { json: { text: esc(text.slice(0, 3800)), failed } };"
       },
       "name": "Format message",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [440, 0]
+      "position": [
+        440,
+        0
+      ]
     },
     {
       "parameters": {
@@ -54,13 +65,17 @@
         "text": "={{ $json.text }}",
         "additionalFields": {
           "appendAttribution": false,
-          "disable_web_page_preview": true
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
         }
       },
       "name": "Send to Telegram",
       "type": "n8n-nodes-base.telegram",
       "typeVersion": 1.2,
-      "position": [660, 0],
+      "position": [
+        660,
+        0
+      ],
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 5000,
@@ -75,13 +90,37 @@
   ],
   "connections": {
     "Every Friday 08:00": {
-      "main": [[{ "node": "Vault review (SSH)", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Vault review (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Vault review (SSH)": {
-      "main": [[{ "node": "Format message", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Format message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Format message": {
-      "main": [[{ "node": "Send to Telegram", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Send to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "settings": {
