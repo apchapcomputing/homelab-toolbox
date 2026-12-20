@@ -80,6 +80,8 @@ A blocked PR is yours: fix it and mark it ready yourself, or close it and move t
 
 **Require passing checks on `develop` too**, so a PR you mark ready by hand still can't merge on red. 🌐 In the browser: the app repo → Settings → Branches (or Rules → Rulesets) → a rule for `develop` → **Require status checks to pass**, add `Tests passed`, and tick **Require branches to be up to date**. Do the same for `main`.
 
+**Models.** Each Claude run passes `--model` from `devloop_models`: Opus to refine, Sonnet to code and fix, Sonnet to review. A review of a size-M task (`devloop_review_large_sizes`) uses Opus (`devloop_review_large_model`). Triage is `""`, the Claude Code default. `backend.txt` in each run folder names the model.
+
 **Local model.** With `devloop_ollama_url` and `devloop_ollama_model` set, the review passes and triage run on Ollama (through its Anthropic-compatible API), and so do the first coding try and its fixes for size-S tasks (`## Size` in the spec). If Ollama is down or a local run fails, Claude does it: a review or triage right away, a coding try on the next cycle. Each run folder's `backend.txt` says which one ran.
 
 **Usage limits.** When a Claude run is refused for a usage or rate limit, nothing is marked failed. The task goes back to where it was, devloop stops for that run, and the next one tries again. Work already committed is kept: a coding run carries on from it, and a review picks up at the review. Editing the task's description starts it over.

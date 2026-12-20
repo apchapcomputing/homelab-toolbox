@@ -53,6 +53,11 @@ ollama_model = {{ devloop_ollama_model | to_json }}
 local_modes = {{ devloop_local_modes | to_json }}
 local_implement_sizes = {{ devloop_local_implement_sizes | to_json }}
 
+# Claude model per run ("opus", "sonnet" or a full model name; "" = Claude Code default).
+# A review of a task whose size is in review_large_sizes uses review_large_model.
+review_large_model = {{ devloop_review_large_model | to_json }}
+review_large_sizes = {{ devloop_review_large_sizes | to_json }}
+
 # Hidden from Claude runs, on top of the home folder and the token folders.
 hidden_paths = {{ [vault_root] | to_json }}
 
@@ -70,3 +75,8 @@ ready = "{{ devloop_sections.ready }}"
 working = "{{ devloop_sections.working }}"
 review = "{{ devloop_sections.review }}"
 live = "{{ devloop_sections.live }}"
+
+[models]
+{% for mode, model in devloop_models.items() %}
+{{ mode }} = {{ model | to_json }}
+{% endfor %}

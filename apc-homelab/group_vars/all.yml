@@ -88,6 +88,14 @@ devloop_ollama_url: ""        # e.g. http://<gpu-pc tailscale name>:11434; "" = 
 devloop_ollama_model: ""      # a tool-calling model with 64k+ context, e.g. qwen3.5
 devloop_local_modes: [review, triage]
 devloop_local_implement_sizes: [S]
+devloop_models:               # Claude model per run; "" = the Claude Code default
+  refine: opus
+  implement: sonnet
+  fix: sonnet                 # fixes after review
+  review: sonnet
+  triage: ""
+devloop_review_large_model: opus   # review of tasks whose ## Size is in the list below
+devloop_review_large_sizes: [M]
 devloop_git_name: devloop
 devloop_git_email: devloop@users.noreply.github.com
 devloop_extra_context: >-

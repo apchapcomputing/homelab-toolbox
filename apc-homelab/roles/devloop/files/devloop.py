@@ -132,6 +132,12 @@ DEFAULTS = {
     "ollama_model": "",
     "local_modes": ["review", "triage"],
     "local_implement_sizes": ["S"],   # first coding try (and its fixes) for tasks this size
+    # Claude model per mode, as --model takes it ("opus", "sonnet" or a full model name).
+    # "" = the Claude Code default for the account. Ollama runs use ollama_model instead.
+    "models": {"refine": "opus", "implement": "sonnet", "fix": "sonnet", "review": "sonnet", "triage": ""},
+    # Review of a task whose '## Size' is in review_large_sizes uses review_large_model.
+    "review_large_model": "opus",
+    "review_large_sizes": ["M"],
     "keep_run_days": 30,
     "workdir": "/var/lib/devloop",
     "claude_bin": "claude",
@@ -188,6 +194,7 @@ class Config:
             sys.exit(f"devloop: unknown key(s) in an [[apps]] entry: {', '.join(unknown)}")
         merged = {**DEFAULTS, **user, **app}
         merged["sections"] = {**DEFAULTS["sections"], **user.get("sections", {}), **app.get("sections", {})}
+        merged["models"] = {**DEFAULTS["models"], **user.get("models", {})}
         for key in ("todoist_project_id", "repo"):
             if not merged.get(key):
                 sys.exit(f"devloop: config is missing '{key}'")
@@ -1049,7 +1056,7 @@ def usage_limit(proc: subprocess.CompletedProcess) -> str | None:
 
 
 def run_claude(cfg: Config, mode: str, cwd: Path, git_dir: Path, prompt: str, run_dir: Path,
-               local: bool = False, label: str = "") -> dict:
+               local: bool = False, label: str = "", model: str = "") -> dict:
     result = run_dir / "result.json"
     result.unlink(missing_ok=True)       # only a file this run wrote counts
     (run_dir / "prompt.txt").write_text(prompt)
@@ -1083,7 +1090,10 @@ def run_claude(cfg: Config, mode: str, cwd: Path, git_dir: Path, prompt: str, ru
         # Ollama's Anthropic-compatible API instead of your Claude plan.
         env.update(ANTHROPIC_BASE_URL=cfg.ollama_url, ANTHROPIC_AUTH_TOKEN="ollama", ANTHROPIC_API_KEY="")
         model_args = ["--model", cfg.ollama_model]
-    (run_dir / "backend.txt").write_text(f"ollama {cfg.ollama_model}\n" if local else "claude\n")
+    elif model:
+        model_args = ["--model", model]
+    (run_dir / "backend.txt").write_text(f"ollama {cfg.ollama_model}\n" if local
+                                         else f"claude {model}".strip() + "\n")
     # No "user" setting source: when devloop runs as the agent, ~/.claude/settings.json has broad
     # allow rules that would widen the lists below. The login is not a setting and still works.
     cmd = [cfg.claude_bin, "-p", "--output-format", "json", "--strict-mcp-config", *model_args,
@@ -1552,8 +1562,15 @@ class Devloop:
                 log(f"ollama: {self.cfg.ollama_model} not reachable at {self.cfg.ollama_url}; using Claude")
         return self._ollama
 
+    def claude_model(self, mode: str, s: Story | None = None) -> str:
+        """The Claude model for a mode: opus for a review of a large task, else models[mode]."""
+        if mode == "review" and s is not None and self.cfg.review_large_model:
+            if spec_size(s.body).upper() in [x.upper() for x in self.cfg.review_large_sizes]:
+                return self.cfg.review_large_model
+        return self.cfg.models.get(mode, "")
+
     def claude(self, mode: str, wt: Path, prompt: str, run_dir: Path, local: bool = False,
-               label: str = "") -> dict:
+               label: str = "", s: Story | None = None) -> dict:
         """label names the run in the log, like "qe review"; it defaults to the mode."""
         git_dir = self.git.prepare(wt)
         if local:
@@ -1567,7 +1584,8 @@ class Devloop:
                 run_dir.mkdir(exist_ok=True)
                 prompt = prompt.replace(str(run_dir.parent / "result.json"), str(run_dir / "result.json"))
                 git_dir = self.git.prepare(wt)
-        return run_claude(self.cfg, mode, wt, git_dir, prompt, run_dir, label=label)
+        return run_claude(self.cfg, mode, wt, git_dir, prompt, run_dir, label=label,
+                          model=self.claude_model(mode, s))
 
     # ------------------------------------------------------------ sync
 
@@ -1794,7 +1812,7 @@ class Devloop:
                         extra=self.cfg.extra_context, body=s.body, history=review_history(rounds),
                         checklist=checklist, result=rd / "result.json")
                     try:
-                        rev = self.claude("review", wt, prompt, rd, local=self.use_local("review"),
+                        rev = self.claude("review", wt, prompt, rd, local=self.use_local("review"), s=s,
                                           label=f"{role} review" + (f" (round {n})" if n > 1 else "")
                                           + (" (retry)" if attempt > 1 else ""))
                     except (ClaudeFailed, RuntimeError, OSError) as e:

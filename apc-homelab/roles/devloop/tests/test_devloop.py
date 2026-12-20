@@ -168,11 +168,26 @@ class RunClaude(unittest.TestCase):
         with self.assertRaisesRegex(dl.ClaudeFailed, "no result.json"):
             self.run_it(local=False)
 
-    def test_claude_run_has_no_model_override(self):
+    def test_claude_run_without_a_model_uses_the_default(self):
         self.run_it(local=False)
         self.assertNotIn("--model", (self.tmp / "args.txt").read_text().splitlines())
         self.assertEqual((self.tmp / "env.txt").read_text(), "")
         self.assertEqual((self.tmp / "run" / "backend.txt").read_text(), "claude\n")
+
+    def test_claude_run_passes_its_model(self):
+        dl.run_claude(self.cfg, "review", self.tmp / "wt", self.tmp / "wt" / ".git",
+                      "review this", self.tmp / "run", model="opus")
+        args = (self.tmp / "args.txt").read_text().splitlines()
+        self.assertEqual(args[args.index("--model") + 1], "opus")
+        self.assertEqual((self.tmp / "env.txt").read_text(), "")
+        self.assertEqual((self.tmp / "run" / "backend.txt").read_text(), "claude opus\n")
+
+    def test_local_run_ignores_the_claude_model(self):
+        dl.run_claude(self.cfg, "review", self.tmp / "wt", self.tmp / "wt" / ".git",
+                      "review this", self.tmp / "run", local=True, model="opus")
+        args = (self.tmp / "args.txt").read_text().splitlines()
+        self.assertEqual(args[args.index("--model") + 1], "qwen3.5")
+        self.assertEqual(args.count("--model"), 1)
 
 
 def tg_msg(uid, text, chat=5, user=7, reply=None):
@@ -355,11 +370,12 @@ class Base(unittest.TestCase):
         self.gh.git = self.git
         self.state = dl.State(Path(self.tmp) / "state.json")
         self.loop = dl.Devloop(self.cfg, self.td, self.gh, self.git, False, self.state, self.tg, "Questward")
-        self.calls, self.replies, self.labels = [], {}, []
+        self.calls, self.replies, self.labels, self.models = [], {}, [], []
         orig = dl.run_claude
 
-        def fake(cfg, mode, cwd, git_dir, prompt, run_dir, local=False, label=""):
+        def fake(cfg, mode, cwd, git_dir, prompt, run_dir, local=False, label="", model=""):
             self.calls.append((mode, local, prompt))
+            self.models.append((mode, model))
             self.labels.append(label or mode)
             r = self.replies.get(mode)
             if callable(r):
@@ -586,6 +602,35 @@ class Implement(Base):
         self.assertTrue(self.loop.blocked_by(a))
         self.state.mark_merged("todoist:B")
         self.assertFalse(self.loop.blocked_by(a))
+
+
+class Models(Base):
+    def test_model_per_mode(self):
+        small = dl.Story("S1", "ready", "t", "## Size\nS\n", "1", "o/r", "main", "develop")
+        medium = dl.Story("M1", "ready", "t", "## Size\nM\n", "1", "o/r", "main", "develop")
+        self.assertEqual(self.loop.claude_model("refine"), "opus")
+        self.assertEqual(self.loop.claude_model("implement", medium), "sonnet")
+        self.assertEqual(self.loop.claude_model("fix", medium), "sonnet")
+        self.assertEqual(self.loop.claude_model("review", small), "sonnet")
+        self.assertEqual(self.loop.claude_model("review", medium), "opus")
+        self.assertEqual(self.loop.claude_model("triage"), "")
+
+    def test_review_of_a_medium_task_runs_on_the_large_model(self):
+        self.td.task("T6", "ready", body="## Size\nM\n")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: y", "pr_body": "b"}
+        self.replies["review"] = {"outcome": "approve", "summary": "ok", "findings": []}
+        self.loop.load()
+        self.loop.implement()
+        self.assertEqual(self.models[0], ("implement", "sonnet"))
+        self.assertTrue(all(m == "opus" for mode, m in self.models if mode == "review"))
+
+    def test_models_from_config_merge_with_defaults(self):
+        path = Path(self.tmp) / "c.toml"
+        path.write_text('todoist_project_id = "1"\nrepo = "o/r"\n[models]\nimplement = "opus"\n')
+        cfg = dl.Config.load(path)
+        self.assertEqual(cfg.models["implement"], "opus")
+        self.assertEqual(cfg.models["refine"], "opus")
+        self.assertEqual(cfg.models["review"], "sonnet")
 
 
 class Local(Base):
