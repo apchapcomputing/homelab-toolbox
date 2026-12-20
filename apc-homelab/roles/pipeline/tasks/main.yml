@@ -8,6 +8,112 @@
   ansible.builtin.set_fact:
     pipeline_uid: "{{ getent_passwd[pipeline_user][1] }}"
 
+# ---- recovery: daily dump, weekly restore test (docs/n8n-recovery.md)
+- name: python3 for the recovery tool
+  ansible.builtin.dnf:
+    name: python3
+    state: present
+
+- name: The recovery tool
+  ansible.builtin.copy:
+    src: n8n_recovery.py
+    dest: /usr/local/bin/n8n-recovery
+    owner: root
+    group: root
+    mode: "0755"
+
+# Dumps hold your workflows and your credentials (encrypted with a key that is NOT in here).
+# Owned by the pipeline user, readable by the admin user so the PC can pull a copy.
+- name: Backup directory
+  ansible.builtin.file:
+    path: "{{ n8n_backup_dir }}"
+    state: directory
+    owner: "{{ pipeline_user }}"
+    group: "{{ pipeline_user }}"
+    mode: "0750"
+
+- name: Let the admin user read the backups
+  ansible.posix.acl:
+    path: "{{ n8n_backup_dir }}"
+    entity: "{{ admin_user }}"
+    etype: user
+    permissions: rx
+    state: present
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Same for files created later (default ACL)
+  ansible.posix.acl:
+    path: "{{ n8n_backup_dir }}"
+    entity: "{{ admin_user }}"
+    etype: user
+    permissions: rx
+    default: true
+    state: present
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: systemd user directory for the pipeline user
+  ansible.builtin.file:
+    path: "/home/{{ pipeline_user }}/.config/systemd/user"
+    state: directory
+    owner: "{{ pipeline_user }}"
+    group: "{{ pipeline_user }}"
+    mode: "0755"
+    recurse: false
+
+- name: Backup and restore-test units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/home/{{ pipeline_user }}/.config/systemd/user/{{ item }}"
+    owner: "{{ pipeline_user }}"
+    group: "{{ pipeline_user }}"
+    mode: "0644"
+  loop:
+    - n8n-backup.service
+    - n8n-backup.timer
+    - n8n-restore-test.service
+    - n8n-restore-test.timer
+  register: recovery_units
+
+- name: Reload the pipeline user's systemd for the recovery units
+  ansible.builtin.systemd:
+    daemon_reload: true
+    scope: user
+  become_user: "{{ pipeline_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ pipeline_uid }}"
+  when: recovery_units is changed
+
+- name: Start the backup and restore-test timers
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    scope: user
+  become_user: "{{ pipeline_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ pipeline_uid }}"
+  loop: [n8n-backup.timer, n8n-restore-test.timer]
+  when: start_pipeline | bool
+
+- name: Has the restore been tested?
+  ansible.builtin.command: /usr/local/bin/n8n-recovery status
+  become_user: "{{ pipeline_user }}"
+  environment:
+    N8N_BACKUP_DIR: "{{ n8n_backup_dir }}"
+  register: recovery_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: start_pipeline | bool
+
+- name: Say so when it has not
+  ansible.builtin.debug:
+    msg: |
+      n8n recovery is NOT proven yet. Do not activate workflows or let approvals depend on this
+      instance until `n8n-recovery status` passes (docs/n8n-recovery.md).
+      {{ recovery_status.stdout }}
+  when: (start_pipeline | bool) and (recovery_status.rc | default(0)) != 0
+
 - name: Stop if n8n is not pinned and the pipeline is about to start
   ansible.builtin.assert:
     that: n8n_version != 'PIN_ME'
