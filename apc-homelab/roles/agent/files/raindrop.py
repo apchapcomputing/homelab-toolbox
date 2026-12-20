@@ -35,6 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import newsletters  # noqa: E402  (same folder; reuses the safe clipping file name)
+import sitecleanup  # noqa: E402  (same folder; tidies a page's text)
 
 FILE = re.compile(r"^raindrop-(\d{1,20})\.json$")
 ID_LINE = re.compile(r"^raindrop_id:[ \t]*(\d+)[ \t]*$", re.M)
@@ -42,6 +43,7 @@ PER_RUN = 5
 MAX_TRIES = 3            # fetch attempts for a page that fails in a way that may pass later
 STATE_KEEP = 5000        # ids remembered in the state file
 HEAD_BYTES = 4096        # how much of each note is searched for raindrop_id
+CURLY_SINGLE = {ord(c): "'" for c in "\u2018\u2019\u201b\u02bc"}   # ‘ ’ ‛ ʼ
 SOURCE_TAG = "sourceℹ/raindrop"
 LIMITS = {"title": 300, "excerpt": 2000, "note": 5000, "text": 3000, "link": 2000}
 MAX_TAGS, MAX_HIGHLIGHTS = 20, 50
@@ -99,8 +101,13 @@ def save_state(path, state):
 
 # ---------------------------------------------------------------- one bookmark
 
+def straighten(text):
+    """Curly single quotes and apostrophes become a plain ' (they render oddly in some Obsidian themes)."""
+    return str(text or "").translate(CURLY_SINGLE)
+
+
 def one_line(value, limit):
-    return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+    return re.sub(r"\s+", " ", straighten(value)).strip()[:limit]
 
 
 def parse_item(text, file_id):
@@ -122,15 +129,15 @@ def parse_item(text, file_id):
     highlights = []
     for h in (raw.get("highlights") or [])[:MAX_HIGHLIGHTS]:
         if isinstance(h, dict) and str(h.get("text") or "").strip():
-            highlights.append({"text": str(h["text"]).strip()[:LIMITS["text"]],
-                               "note": str(h.get("note") or "").strip()[:LIMITS["text"]]})
+            highlights.append({"text": straighten(h["text"]).strip()[:LIMITS["text"]],
+                               "note": straighten(h.get("note")).strip()[:LIMITS["text"]]})
     return {
         "id": file_id,
         "title": one_line(raw.get("title"), LIMITS["title"]) or link,
         "link": link,
         "type": one_line(raw.get("type"), 20).lower(),
-        "excerpt": str(raw.get("excerpt") or "").strip()[:LIMITS["excerpt"]],
-        "note": str(raw.get("note") or "").strip()[:LIMITS["note"]],
+        "excerpt": straighten(raw.get("excerpt")).strip()[:LIMITS["excerpt"]],
+        "note": straighten(raw.get("note")).strip()[:LIMITS["note"]],
         "tags": tags[:MAX_TAGS],
         "created": one_line(raw.get("created"), 40),
         "last_update": one_line(raw.get("lastUpdate"), 40),
@@ -287,14 +294,14 @@ def site_text(page):
         except Exception:   # a broken page is not worth a failed run
             continue
         lines, last = [], None
-        for raw in "".join(parser.parts).splitlines():
+        for raw in straighten("".join(parser.parts)).splitlines():  # after the parser: &rsquo; is decoded by now
             line = re.sub(r"[ \t ]+", " ", raw).strip()
             if re.match(r"^summary:\s*(\"\")?\s*$", line, re.I):
                 line += " ."          # `process` looks for an empty `summary:` line
             if line and line != last:
                 lines.append(line)
             last = line
-        lines = drop_link_lists(lines)
+        lines = drop_link_lists(sitecleanup.clean(lines))
         text = re.sub(r"\n{3,}", "\n\n", "\n\n".join(lines)).strip()
         if len(text) >= 500:
             return text[:MAX_SITE_TEXT]

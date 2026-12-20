@@ -51,6 +51,20 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(item["tags"], ["Big-Ideas", "a/b", "x" * 60])
         self.assertEqual(item["highlights"], [{"text": "quote", "note": "mine"}])
 
+    def test_curly_single_quotes_become_straight(self):
+        item = rd.parse_item(json.dumps(bookmark(7, title="Don\u2019t panic", note="I don\u2019t want to be an influencer.",
+                                                 excerpt="It\u2019s \u2018fine\u2019",
+                                                 highlights=[{"text": "I don\u2019t", "note": "that\u2019s mine"}])), "7")
+        self.assertEqual((item["title"], item["note"], item["excerpt"]), ("Don't panic", "I don't want to be an influencer.", "It's 'fine'"))
+        self.assertEqual(item["highlights"], [{"text": "I don't", "note": "that's mine"}])
+        note = rd.build_note(item, "2026-12-20")
+        self.assertNotRegex(note, "[\u2018\u2019]")
+        self.assertIn("> I don't", note)
+
+    def test_double_curly_quotes_are_left_alone(self):
+        item = rd.parse_item(json.dumps(bookmark(7, note="\u201cquoted\u201d")), "7")
+        self.assertEqual(item["note"], "\u201cquoted\u201d")
+
     def test_unusable_files_are_refused(self):
         for bad in ["not json", "[1]", json.dumps(bookmark(8)), json.dumps(bookmark(7, link="ftp://x/y")),
                     json.dumps(bookmark(7, link="javascript:alert(1)")), json.dumps(bookmark(7, link="https://u:p@host/x")),
@@ -398,7 +412,7 @@ class DispatcherTest(RunCase):
         root = Path(self.tmp.name)
         jobs = root / "jobs"
         (jobs / "lib").mkdir(parents=True)
-        for name in ("vault_review.py", "newsletters.py", "raindrop.py"):
+        for name in ("vault_review.py", "newsletters.py", "raindrop.py", "sitecleanup.py"):
             (jobs / "lib" / name).write_text((FILES / name).read_text())
         write_script(jobs / "raindrop", render("brain-run-jobs/raindrop.sh.j2", {
             "brain_run_dir": jobs, "inbox_dir": self.inbox, "vault_root": root / "vault_root", "vault_name": "make",

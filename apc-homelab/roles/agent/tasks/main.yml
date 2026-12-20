@@ -83,6 +83,7 @@
     - newsletters.py
     - explain.py
     - raindrop.py
+    - sitecleanup.py
 
 - name: Look for jobs that are installed but no longer listed
   ansible.builtin.find:
