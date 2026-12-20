@@ -31,22 +31,12 @@ If the tailnet name does not resolve, put the Dell's Tailscale IP (`tailscale ip
 ## 3. The key n8n uses to reach the agent
 
 ```bash
-# PC, inside apc-homelab/ (both files are git-ignored)
+# PC, inside apc-homelab/ (the key files and local.yml are git-ignored)
 ssh-keygen -t ed25519 -f n8n_to_agent -N ""
-printf 'n8n_ssh_pubkey: "%s"\n' "$(cat n8n_to_agent.pub)" > local.yml
-# your real names live only here, never in the repo (it is public):
-cat >> local.yml <<'YML'
-ts_fqdn: rhel10-dell.<your-tailnet>.ts.net
-github_backup_url: git@github.com:<you>/<your-vault-repo>.git
-# Switches for the optional services. They are not in group_vars/all.yml and the roles have no
-# defaults, so Ansible stops with "'start_devloop' is undefined" if one is missing.
-start_claude_rc: false      # true once `claude` is logged in as the agent (docs/claude-remote-control.md)
-start_devloop: false        # true after the devloop tokens exist and its dry run looks right (docs/devloop.md)
-devloop_telegram_chat_id: 0     # 0 = no Telegram (docs/devloop.md, "Telegram")
-devloop_telegram_user_id: 0
-YML
+cp local.example.yml local.yml
+cat n8n_to_agent.pub        # copy this line into n8n_ssh_pubkey in local.yml
 ```
-Edit the first two values to your real ones; leave the switches `false` until their doc says to turn them on. In the commands below, replace `your-tailnet` with your tailnet name as well.
+Edit `local.yml`: set `n8n_ssh_pubkey`, `ts_fqdn` and `github_backup_url` to your real values. Leave the switches below them `false` until their doc says to turn them on; the roles have no defaults for them, so a missing one stops the play with `'start_devloop' is undefined`. In the commands below, replace `your-tailnet` with your tailnet name as well.
 
 ## 4. One-time fixes on the Dell (it was set up by hand)
 

@@ -1,0 +1,15 @@
+# Copy to local.yml (git-ignored) and fill in. Pass it to every run: ansible-playbook site.yml -e @local.yml ...
+# Your real names and keys live only in local.yml, never in the repo (it is public).
+
+# Your own values (docs/runbook.md, step 3).
+n8n_ssh_pubkey: "ssh-ed25519 AAAA... n8n"               # contents of n8n_to_agent.pub
+ts_fqdn: rhel10-dell.<your-tailnet>.ts.net
+github_backup_url: git@github.com:<you>/<your-vault-repo>.git
+
+# Switches for the optional services. group_vars/all.yml and the roles have no defaults for these,
+# so Ansible stops with "'start_devloop' is undefined" if one is missing. Keep them false until
+# the doc named beside each one says to turn it on.
+start_claude_rc: false          # true once `claude` is logged in as the agent (docs/claude-remote-control.md)
+start_devloop: false            # true after the devloop tokens exist and the dry run looks right (docs/devloop.md)
+devloop_telegram_chat_id: 0     # 0 = no Telegram (docs/devloop.md, "Telegram")
+devloop_telegram_user_id: 0
