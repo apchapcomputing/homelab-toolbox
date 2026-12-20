@@ -116,7 +116,7 @@ read -rsp 'Todoist token: ' T && printf '%s' "$T" | sudo install -m 600 -o root 
    ```bash
    read -rsp 'Telegram token: ' T && printf '%s' "$T" | sudo install -m 600 -o root -g root /dev/stdin /etc/devloop/telegram-token; unset T; echo
    ```
-4. Set `devloop_telegram_chat_id` and `devloop_telegram_user_id` in `group_vars/all.yml`, and re-run the playbook (step 4) so the service picks up the token.
+4. Set `devloop_telegram_chat_id` and `devloop_telegram_user_id` in `local.yml`, and re-run the playbook (step 4) so the service picks up the token.
 
 How to use it: **reply** to a question message to answer it ("defaults are fine" works). Any other message is feedback for the next build.
 
@@ -128,7 +128,7 @@ On the GPU PC, run Ollama 0.14 or newer, reachable over Tailscale, with a tool-c
 
 `devloop_apps` in `group_vars/all.yml` already lists the Questward project and repo; it only seeds `/etc/devloop/apps.toml` the first time (see "Changing or adding apps"). Check `devloop_git_name` and `devloop_git_email`, then:
 ```bash
-ansible-playbook site.yml --tags users,devloop --ask-become-pass
+ansible-playbook site.yml -e @local.yml --tags users,devloop --ask-become-pass
 ```
 
 ### 5. Log Claude in as the devloop user
@@ -150,7 +150,7 @@ sudo systemd-run --unit=devloop-dryrun --wait -p User=agent -p StateDirectory=de
   /usr/local/bin/devloop --dry-run
 sudo journalctl -u devloop-dryrun -n 100 --no-pager -o cat
 ```
-Don't add `--pipe`: it fails with `status=208/STDIN`. The output goes to the journal, which the last command shows. It prints the task count per section and what it would do. Add `--mode build` (or `refine`, `summary`) to see one mode; a dry build does one cycle. Delete or move any placeholder tasks out of MVP Backlog first, because devloop will try to refine every task there. Then set `start_devloop: true` and re-run `--tags devloop`.
+Don't add `--pipe`: it fails with `status=208/STDIN`. The output goes to the journal, which the last command shows. It prints the task count per section and what it would do. Add `--mode build` (or `refine`, `summary`) to see one mode; a dry build does one cycle. Delete or move any placeholder tasks out of MVP Backlog first, because devloop will try to refine every task there. Then set `start_devloop: true` in `local.yml` and re-run `--tags devloop`.
 
 ## Changing or adding apps
 
@@ -186,7 +186,7 @@ base_branch = "develop"                    # optional: base_branch, trusted_uids
 - Schedule: `systemctl list-timers 'devloop-*'`
 - Log: `journalctl -u 'devloop@*' -n 100`
 - Each Claude run's prompt, output and result (code, each review pass and fix session get a folder): `/var/lib/devloop/runs/` (kept 30 days)
-- Pause: `sudo systemctl stop 'devloop-*.timer'`, or set `start_devloop: false` and re-run `--tags devloop`.
+- Pause: `sudo systemctl stop 'devloop-*.timer'`, or set `start_devloop: false` in `local.yml` and re-run `--tags devloop`.
 - Answering a question: add a comment on the task, or reply to the Telegram message. Nothing else.
 - Sending a task back for more work: move it to MVP Backlog and add a comment (even "go"), since devloop waits while its own comment is the newest.
 - Throughput: at most 1 implement and 3 refines per 10-minute build cycle (`devloop_max_*`). One implement is up to 11 Claude sessions (code, then up to 2 rounds of 2 to 4 review passes and a fix), and the usage limits are shared with your own Claude use. Lower `devloop_max_review_rounds` to 1, trim `devloop_review_passes`, or point reviews at Ollama to cut that. Watch the first few summaries to see how much fits in a night.

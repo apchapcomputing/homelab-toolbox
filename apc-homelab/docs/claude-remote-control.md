@@ -15,13 +15,13 @@ Both of these are one-time and are done by hand as `agent`, because they are int
 
 ## Turn it on
 
-In `group_vars/all.yml` (or `local.yml`) set `start_claude_rc: true`, then from the PC:
+In `local.yml` (git-ignored, in `apc-homelab/`) set `start_claude_rc: true`, then from the PC:
 
 ```bash
 ansible-playbook site.yml -e @local.yml --tags agent --ask-become-pass
 ```
 
-The unit is installed even while `start_claude_rc` is false. The flag only controls whether it is enabled and started.
+The unit is installed even while `start_claude_rc` is false. The flag only controls whether it is enabled and started. It has no default: `local.yml` must define it (see the runbook, step 3), or the play stops with `'start_claude_rc' is undefined`.
 
 If you currently have Claude running under tmux for Remote Control, stop that one first or you will have two sessions with the same name.
 

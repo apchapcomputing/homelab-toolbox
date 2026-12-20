@@ -38,9 +38,15 @@ printf 'n8n_ssh_pubkey: "%s"\n' "$(cat n8n_to_agent.pub)" > local.yml
 cat >> local.yml <<'YML'
 ts_fqdn: rhel10-dell.<your-tailnet>.ts.net
 github_backup_url: git@github.com:<you>/<your-vault-repo>.git
+# Switches for the optional services. They are not in group_vars/all.yml and the roles have no
+# defaults, so Ansible stops with "'start_devloop' is undefined" if one is missing.
+start_claude_rc: false      # true once `claude` is logged in as the agent (docs/claude-remote-control.md)
+start_devloop: false        # true after the devloop tokens exist and its dry run looks right (docs/devloop.md)
+devloop_telegram_chat_id: 0     # 0 = no Telegram (docs/devloop.md, "Telegram")
+devloop_telegram_user_id: 0
 YML
 ```
-Edit those two lines to your real values. In the commands below, replace `your-tailnet` with your tailnet name as well.
+Edit the first two values to your real ones; leave the switches `false` until their doc says to turn them on. In the commands below, replace `your-tailnet` with your tailnet name as well.
 
 ## 4. One-time fixes on the Dell (it was set up by hand)
 
