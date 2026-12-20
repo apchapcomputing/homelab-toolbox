@@ -5,10 +5,11 @@
 2. Pick one note from the chosen folders. It is the same note for a whole ISO week.
 3. Ask Claude, with no tools, which other notes that note should link to. Claude sees a
    shortlist built here and its answer is checked against that list.
-4. Write a report note into the report folder and print a short digest for Telegram.
+4. Print a short plain-text digest. n8n sends it to Telegram.
 
-The only thing this script writes is the report. It never edits an existing note.
-Exit codes: 0 done, 1 could not write the report, 2 bad arguments, 3 no notes to pick from.
+This script is read-only: it writes nothing to the vault. (It makes one temporary empty
+folder as Claude's working directory and removes it.)
+Exit codes: 0 done, 2 bad arguments, 3 no notes to pick from.
 """
 import argparse
 import datetime
@@ -39,8 +40,7 @@ STOPWORDS = frozenset(
 )
 SHORTLIST_SIZE = 30
 MAX_SUGGESTIONS = 5
-ORPHANS_IN_REPORT = 25
-ORPHANS_IN_DIGEST = 5
+ORPHANS_IN_DIGEST = 10
 
 
 def log(message):
@@ -51,7 +51,7 @@ def log(message):
 
 def list_notes(vault, skip_top):
     """Every .md file as a vault-relative path with forward slashes. Hidden folders and the
-    top-level folders in skip_top (the report folder, extra excludes) are left out."""
+    top-level folders in skip_top are left out."""
     notes = []
     for root, dirs, files in os.walk(vault):
         rel_root = os.path.relpath(root, vault)
@@ -312,50 +312,18 @@ def parse_suggestions(text, allowed, limit=MAX_SUGGESTIONS):
 
 # ---------------------------------------------------------------- output
 
-def wikilink(path):
-    return "[[" + path[:-3] + "]]"
-
-
 def plain(path):
     return path[:-3]
 
 
-def render_report(week, today, chosen, counts, suggestions, how, orphans, total):
+def render_digest(week, chosen, counts, suggestions, how, orphans, total):
     lines = [
-        "---",
-        "type: vault-review",
-        "week: " + week,
-        "generated: " + today.isoformat(),
-        "---",
-        "# Vault review " + week,
+        "Vault review " + week,
         "",
-        "## Note of the week",
+        "Note of the week: %s (links to %d notes, linked from %d)" % ((plain(chosen),) + tuple(counts)),
         "",
-        wikilink(chosen) + " (links to %d notes, linked from %d)" % counts,
-        "",
-        "## Suggested links (%s)" % how,
-        "",
+        "Suggested links (%s):" % how,
     ]
-    if suggestions:
-        for s in suggestions:
-            lines.append("- %s%s" % (wikilink(s["path"]), (": " + s["reason"]) if s["reason"] else ""))
-    else:
-        lines.append("Nothing in the vault matched well enough.")
-    lines += [
-        "",
-        "## Unlinked notes (no incoming or outgoing links)",
-        "",
-        "%d of %d notes." % (len(orphans), total),
-        "",
-    ]
-    lines += ["- " + wikilink(o) for o in orphans[:ORPHANS_IN_REPORT]]
-    if len(orphans) > ORPHANS_IN_REPORT:
-        lines.append("- and %d more" % (len(orphans) - ORPHANS_IN_REPORT))
-    return "\n".join(lines) + "\n"
-
-
-def render_digest(week, chosen, suggestions, how, orphans, total, report_path):
-    lines = ["Vault review " + week, "", "Note of the week: " + plain(chosen), "", "Suggested links (%s):" % how]
     if suggestions:
         for s in suggestions:
             lines.append("- %s%s" % (plain(s["path"]), (": " + s["reason"]) if s["reason"] else ""))
@@ -365,30 +333,7 @@ def render_digest(week, chosen, suggestions, how, orphans, total, report_path):
     lines += ["- " + plain(o) for o in orphans[:ORPHANS_IN_DIGEST]]
     if len(orphans) > ORPHANS_IN_DIGEST:
         lines.append("- and %d more" % (len(orphans) - ORPHANS_IN_DIGEST))
-    if report_path:
-        lines += ["", "Full report: " + report_path]
     return "\n".join(lines) + "\n"
-
-
-def write_report(vault, out_dir, name, content):
-    folder = Path(vault) / out_dir
-    folder.mkdir(exist_ok=True)
-    try:
-        os.chmod(folder, 0o2775)  # group-writable so Obsidian Sync can write here too
-    except OSError:
-        pass
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".tmp-", suffix=".md")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        os.chmod(tmp, 0o664)
-        os.replace(tmp, folder / name)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 # ---------------------------------------------------------------- main
@@ -397,28 +342,22 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Weekly Obsidian vault review.")
     parser.add_argument("--vault", required=True, help="the vault folder")
     parser.add_argument("--folders", default="Resources,To Organize", help="comma-separated folders to pick the note from")
-    parser.add_argument("--out-dir", default="Reviews", help="top-level folder for the report")
-    parser.add_argument("--exclude", default="", help="comma-separated top-level folders to ignore")
+    parser.add_argument("--exclude", default="", help="comma-separated top-level folders to leave out, such as Templates")
     parser.add_argument("--week", default="", help="week key such as 2026-W52 (default: this week)")
     parser.add_argument("--claude-bin", default="", help="path to claude; empty skips the suggestions step")
     parser.add_argument("--settings", default="", help="Claude settings file")
     parser.add_argument("--timeout", type=int, default=600, help="seconds to wait for Claude")
-    parser.add_argument("--dry-run", action="store_true", help="print the digest, write no report")
     args = parser.parse_args(argv)
 
     vault = Path(args.vault)
     if not vault.is_dir():
         log("not a folder: %s" % vault)
         return 2
-    out_dir = args.out_dir.strip("/")
-    if not re.fullmatch(r"[A-Za-z0-9 _-]+", out_dir):
-        log("the report folder must be one plain top-level folder name")
-        return 2
 
     today = datetime.date.today()
     iso = today.isocalendar()
     week = args.week or "%d-W%02d" % (iso[0], iso[1])
-    skip_top = {out_dir} | {e.strip() for e in args.exclude.split(",") if e.strip()}
+    skip_top = {e.strip() for e in args.exclude.split(",") if e.strip()}
     folders = [f for f in args.folders.split(",") if f.strip()]
 
     notes = list_notes(vault, skip_top)
@@ -444,18 +383,8 @@ def main(argv=None):
             log("no usable answer from Claude, using the keyword matches")
             suggestions = [{"path": c["path"], "reason": ""} for c in candidates[:3]]
 
-    report_name = "%s vault review.md" % week
-    report_path = None
-    if not args.dry_run:
-        counts = (len(outgoing[chosen]), len(incoming[chosen]))
-        try:
-            write_report(vault, out_dir, report_name,
-                         render_report(week, today, chosen, counts, suggestions, how, orphans, len(notes)))
-        except OSError as exc:
-            log("could not write the report: %s" % exc)
-            return 1
-        report_path = "%s/%s" % (out_dir, report_name)
-    sys.stdout.write(render_digest(week, chosen, suggestions, how, orphans, len(notes), report_path))
+    counts = (len(outgoing[chosen]), len(incoming[chosen]))
+    sys.stdout.write(render_digest(week, chosen, counts, suggestions, how, orphans, len(notes)))
     return 0
 
 

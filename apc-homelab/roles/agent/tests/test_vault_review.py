@@ -93,15 +93,13 @@ class LinkGraphTest(VaultCase):
         self.assertEqual(vr.find_orphans(notes, out, inc), [])
 
     def test_hidden_folders_and_skipped_folders_are_ignored(self):
-        self.note("A.md", "[[Report]]")
-        self.note("Reviews/2026-W01 vault review.md", "[[A]]")
-        self.note("Reviews/Report.md")
+        self.note("A.md", "[[Template note]]")
+        self.note("Templates/Template note.md", "[[A]]")
         self.note(".obsidian/ignored.md")
         self.note(".trash/old.md")
-        self.note("Templates/T.md")
-        notes, out, inc = self.graph(skip={"Reviews", "Templates"})
+        notes, out, inc = self.graph(skip={"Templates"})
         self.assertEqual(notes, ["A.md"])
-        # The report folder is not part of the graph, so reports never hide an unlinked note.
+        # A skipped folder is not part of the graph, so its links connect nothing.
         self.assertEqual(vr.find_orphans(notes, out, inc), ["A.md"])
 
 
@@ -210,6 +208,10 @@ class EndToEndTest(VaultCase):
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
         return str(script)
 
+    def snapshot(self):
+        return {str(p.relative_to(self.vault)): p.read_bytes() if p.is_file() else None
+                for p in sorted(self.vault.rglob("*"))}
+
     def run_main(self, *extra):
         argv = ["--vault", str(self.vault), "--folders", "Resources,To Organize", "--week", "2026-W52", *extra]
         out, err = io.StringIO(), io.StringIO()
@@ -222,16 +224,11 @@ class EndToEndTest(VaultCase):
         code, out, err = self.run_main("--claude-bin", claude, "--settings", "/etc/brain/x.json")
         self.assertEqual(code, 0, err)
         self.assertIn("Vault review 2026-W52", out)
-        self.assertIn("Note of the week: To Organize/Sourdough starter", out)
-        self.assertIn("by Claude", out)
+        self.assertIn("Note of the week: To Organize/Sourdough starter (links to 0 notes, linked from 0)", out)
+        self.assertIn("Suggested links (by Claude):", out)
         self.assertIn("- Recipes/Sourdough bread: same starter", out)
         self.assertIn("Unlinked notes: 2 of 4", out)
-        self.assertIn("Full report: Reviews/2026-W52 vault review.md", out)
-
-        report = (self.vault / "Reviews" / "2026-W52 vault review.md").read_text()
-        self.assertIn("type: vault-review", report)
-        self.assertIn("[[To Organize/Sourdough starter]] (links to 0 notes, linked from 0)", report)
-        self.assertIn("- [[Recipes/Sourdough bread]]: same starter", report)
+        self.assertIn("- Recipes/Sourdough bread\n- To Organize/Sourdough starter", out)
 
         # Claude gets no tools and an unrelated note stays out of what it sees.
         args = self.args_file.read_text().splitlines()
@@ -242,12 +239,12 @@ class EndToEndTest(VaultCase):
         self.assertIn("Feeding a sourdough starter", prompt)
         self.assertNotIn("Trams and tiles", prompt)
 
-    def test_the_report_does_not_hide_unlinked_notes_next_week(self):
+    def test_the_vault_is_left_exactly_as_it_was(self):
+        before = self.snapshot()
         claude = self.fake_claude('{"links": [{"note": "Recipes/Sourdough bread.md", "reason": "r"}]}')
-        self.run_main("--claude-bin", claude)
-        code, out, _ = self.run_main("--claude-bin", claude)
-        self.assertEqual(code, 0)
-        self.assertIn("Unlinked notes: 2 of 4", out)
+        self.assertEqual(self.run_main("--claude-bin", claude)[0], 0)
+        self.assertEqual(self.run_main()[0], 0)
+        self.assertEqual(self.snapshot(), before)
 
     def test_falls_back_to_keywords_when_claude_fails(self):
         claude = self.fake_claude("", exit_code=1)
@@ -264,11 +261,19 @@ class EndToEndTest(VaultCase):
                 self.assertEqual(code, 0)
                 self.assertIn("keyword match only", out)
 
-    def test_dry_run_writes_nothing(self):
-        code, out, _ = self.run_main("--dry-run")
+    def test_excluded_folders_stay_out_of_the_review(self):
+        self.note("Templates/T.md", "template")
+        code, out, _ = self.run_main("--exclude", "Templates")
         self.assertEqual(code, 0)
-        self.assertNotIn("Full report", out)
-        self.assertFalse((self.vault / "Reviews").exists())
+        self.assertIn("Unlinked notes: 2 of 4", out)
+
+    def test_long_orphan_list_is_cut_off(self):
+        for i in range(25):
+            self.note("Misc/Loose %02d.md" % i)
+        code, out, _ = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertIn("Unlinked notes: 27 of 29", out)
+        self.assertIn("- and 17 more", out)
 
     def test_no_notes_in_the_folders_is_an_error(self):
         code, out, err = self.run_main("--folders", "Nowhere")
@@ -276,11 +281,7 @@ class EndToEndTest(VaultCase):
         self.assertIn("No notes found in Nowhere", out)
         self.assertIn("no notes found", err)
 
-    def test_bad_arguments(self):
-        for extra in (["--out-dir", "../x"], ["--out-dir", "a/b"], ["--out-dir", ""]):
-            with self.subTest(extra=extra):
-                code, _, _ = self.run_main(*extra)
-                self.assertEqual(code, 2)
+    def test_missing_vault(self):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(vr.main(["--vault", str(self.vault / "missing")]), 2)

@@ -50,10 +50,9 @@ brain_run_jobs:
   - process
   - vault-review
 # Weekly vault review (docs/brain-run-jobs.md). Folders to pick the note of the week from,
-# comma-separated, relative to the vault. The report goes in vault_review_out_dir and that
-# folder is left out of the link graph, as are the folders in vault_review_exclude.
+# comma-separated, relative to the vault. vault_review_exclude lists top-level folders to
+# leave out of the link graph entirely (for example Templates). The job writes nothing.
 vault_review_folders: "Resources,To Organize"
-vault_review_out_dir: Reviews
 vault_review_exclude: ""
 claude_bin: /home/agent/.local/bin/claude
 claude_headless_settings: /etc/brain/claude-headless.json

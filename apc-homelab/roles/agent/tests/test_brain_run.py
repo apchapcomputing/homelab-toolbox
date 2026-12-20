@@ -183,7 +183,6 @@ class VaultReviewJobTest(unittest.TestCase):
             "vault_root": root / "vaults",
             "vault_name": "make",
             "vault_review_folders": "Resources,To Organize",
-            "vault_review_out_dir": "Reviews",
             "vault_review_exclude": "",
             "claude_bin": "",
             "claude_headless_settings": "",
@@ -202,7 +201,7 @@ class VaultReviewJobTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Note of the week: Resources/Gardens", r.stdout)
         self.assertIn("Unlinked notes: 1 of 3", r.stdout)
-        self.assertEqual(len(list((self.vault / "Reviews").glob("*vault review.md"))), 1)
+        self.assertEqual(sorted(p.name for p in self.vault.rglob("*.md")), ["Gardens.md", "Lonely.md", "Soil.md"])
 
     def test_a_second_review_while_one_runs_is_refused(self):
         import fcntl
