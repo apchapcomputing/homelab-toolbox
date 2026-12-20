@@ -150,7 +150,10 @@ Open `https://rhel10-dell.your-tailnet.ts.net`, create the owner account, turn o
    `cat n8n_to_agent` (PC). Then delete the private key file from the PC if you do not want it.
 3. **Import.** Workflows, Import from file: `apc-homelab/n8n-workflows/todoist-to-inbox.json`.
    Open each node with a warning and pick the credentials above.
-4. **Save the key backup.** Confirm the n8n encryption key is in your password manager.
+4. **Alerts.** Also import `apc-homelab/n8n-workflows/alert-on-error.json`, add a Telegram API credential,
+   set the chat id, press Execute Workflow to receive the test message, and set it as the Error workflow of
+   `Todoist to inbox`. Steps in `docs/n8n-workflow.md`.
+5. **Save the key backup.** Confirm the n8n encryption key is in your password manager.
 
 ## 11. First real test: the YouTube task
 

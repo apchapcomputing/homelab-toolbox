@@ -8,14 +8,16 @@ systemd starts one mode at a time (devloop@<mode>.service):
            triage, re-refine only the tasks you answered (no new questions overnight),
            implement. Doesn't start coding when it could run past the end.
   summary  7:30 AM. What happened overnight, sent on Telegram.
-  inbox    Every 15 minutes. Telegram answers and feedback only. No Claude.
+  inbox    Every 15 minutes. Telegram answers and feedback, then a look at PRs and deployments
+           (alerts: preview ready, production deployed). No Claude.
   all      One pass of everything (handy by hand, and for a dry run).
 
 The passes, for each app in apps.toml (a Todoist project and the GitHub repo its work goes into):
 
   sync       tasks in Review. PR closed without merging -> back to MVP Backlog with a
              comment. PR merged into develop -> a comment, and the task stays in Review
-             until develop reaches main, then it moves to Live Production.
+             until develop reaches main and a production deployment of it succeeded,
+             then it moves to Live Production.
   triage     your Telegram feedback for this app -> small fix tasks, which run first.
   refine     tasks in MVP Backlog: Claude reads the repo read-only and writes a spec
              into the task description. Task -> Ready, or it stays in MVP Backlog with
@@ -24,7 +26,7 @@ The passes, for each app in apps.toml (a Todoist project and the GitHub repo its
              devloop commits, then read-only reviewers (QE and prodsec always, devops and
              UX when the change touches their area) check the change and a fresh session
              fixes what they find (up to max_review_rounds). devloop pushes
-             claude/task-<id> and opens a PR into develop. Task -> Review.
+             feat/<code>-<title> (like feat/B003-quest-and-stage-editor) and opens a PR into develop. Task -> Review.
 
 You review the PR, merge it into develop, run it, and merge develop into main when you
 release. devloop never merges anything.
@@ -117,6 +119,16 @@ DEFAULTS = {
     "required_checks": [],
     "checks_timeout_min": 60,      # still pending or missing after this: the PR is marked blocked
     "blocked_label": "devloop: blocked",
+    # Alerts. Previews and production deploys are read from the GitHub deployments of the exact
+    # commit (Vercel and others post them). devloop polls GitHub from the inbox timer; nothing
+    # listens for webhooks. A verified PR is announced once its preview is ready. A task moves to
+    # Live Production, and you are told, only when a production deployment of a commit that
+    # contains it succeeded. A merge into the default branch does not prove that. Apps that do not
+    # report deployments to GitHub set require_production_deploy = false.
+    "preview_timeout_min": 30,           # verified, but no preview showed up: say so
+    "production_environment": "Production",
+    "require_production_deploy": True,
+    "production_deploy_timeout_min": 30, # on the default branch, but no successful deployment yet: say so
     "triage_timeout_min": 20,
     "triage_max_turns": 40,
     # Schedule (local time in `timezone`). systemd starts each mode; build loops until build_until.
@@ -158,7 +170,8 @@ DEFAULTS = {
 # What one [[apps]] entry in apps.toml may set. Everything else comes from config.toml.
 APP_KEYS = {"name", "todoist_project_id", "repo", "base_branch", "trusted_uids", "extra_context",
             "sections", "max_review_rounds", "review_passes", "sandbox_domains", "required_checks",
-            "checks_timeout_min"}
+            "checks_timeout_min", "preview_timeout_min", "production_environment",
+            "require_production_deploy", "production_deploy_timeout_min"}
 
 
 def log(msg: str) -> None:
@@ -322,6 +335,52 @@ class GitHub:
         out = self.rest("GET", f"/repos/{repo}/compare/{urllib.parse.quote(branch, safe='')}...{sha}")
         return out["status"] in ("behind", "identical")
 
+    def deploy_state(self, repo: str, d: dict) -> dict:
+        """One deployment and how it went: success, failure, pending, or inactive (superseded)."""
+        sts = self.rest("GET", f"/repos/{repo}/deployments/{d['id']}/statuses?per_page=10")   # newest first
+        newest = sts[0]["state"] if sts else ""
+        won = next((st for st in sts if st["state"] == "success"), None)
+        if newest in ("failure", "error"):
+            state = "failure"
+        elif won:                    # it succeeded at some point; a later 'inactive' only means superseded
+            state = "success"
+        elif newest == "inactive":
+            state = "inactive"
+        else:
+            state = "pending"
+        shown = won or (sts[0] if sts else {})
+        return {"sha": d["sha"], "state": state, "url": shown.get("environment_url") or "",
+                "log_url": shown.get("log_url") or shown.get("target_url") or ""}
+
+    def preview(self, repo: str, sha: str, production_env: str) -> dict:
+        """The preview of exactly this commit: ready (with its URL), failed, or waiting."""
+        found = [self.deploy_state(repo, d)
+                 for d in self.rest("GET", f"/repos/{repo}/deployments?sha={sha}&per_page=20")
+                 if d["sha"] == sha and d.get("environment") != production_env]
+        ready = next((d for d in found if d["state"] == "success" and d["url"]), None)
+        if ready:
+            return {**ready, "state": "ready"}
+        failed = next((d for d in found if d["state"] == "failure"), None)
+        if failed and not any(d["state"] == "pending" for d in found):
+            return {**failed, "state": "failed"}
+        return {"state": "waiting"}
+
+    def production(self, repo: str, sha: str, production_env: str) -> dict:
+        """Did a production deployment of a commit that contains `sha` succeed?  Merging into the
+        default branch only says the code is there, not that it is live.
+        -> deployed (with the commit that was deployed), failed, or waiting."""
+        deps = self.rest("GET", f"/repos/{repo}/deployments?"
+                                + urllib.parse.urlencode({"environment": production_env, "per_page": 20}))
+        mine = [self.deploy_state(repo, d) for d in deps[:10]       # newest first
+                if d["sha"] == sha or self.is_ancestor(repo, d["sha"], sha)]
+        for d in reversed(mine):          # the first deployment that carried the change
+            if d["state"] == "success":
+                return {**d, "state": "deployed"}
+        failed = next((d for d in mine if d["state"] == "failure"), None)
+        if failed and not any(d["state"] == "pending" for d in mine):
+            return {**failed, "state": "failed"}
+        return {"state": "waiting"}
+
     def preview_url(self, repo: str, ref: str) -> str:
         """Latest successful deployment URL for a branch (Vercel and others post these), or ''."""
         try:
@@ -463,6 +522,45 @@ def route_feedback(text: str, apps: list[str]) -> tuple[str | None, str]:
     return (apps[0], text) if len(apps) == 1 else (None, text)
 
 
+# ---------------------------------------------------------------- branch names
+
+_LEADING_WORDS = {"a", "an", "the", "add", "build", "create", "implement", "enforce", "make", "support",
+                  "set", "up", "use", "write", "run", "finish", "fix"}
+
+
+def branch_name(title: str, task_id: str) -> str:
+    """feat/B003-quest-and-stage-editor from 'B003 · Build the quest and stage editor'.
+
+    'fix: ...' tasks (the ones triage makes) get 'fix/'; everything else 'feat/'. A leading code like
+    B003 is kept as written. Without one, the task id ends the name so two tasks can't share a branch."""
+    text = title.strip()
+    kind = "feat"
+    m = re.match(r"(?i)(feat|fix|chore|docs|refactor|test|ci)(\([^)]*\))?!?:\s*", text)
+    if m:
+        kind = "fix" if m.group(1).lower() == "fix" else "feat"
+        text = text[m.end():]
+    code = ""
+    m = re.match(r"([A-Za-z]{1,3}\d{1,4})\b\s*[·:\-–—.]*\s*", text)
+    if m:
+        code, text = m.group(1).upper(), text[m.end():]
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    while len(words) > 2 and words[0] in _LEADING_WORDS:
+        words.pop(0)
+    slug = ""
+    for w in words:
+        if len(slug) + len(w) + 1 > 40:
+            break
+        slug = f"{slug}-{w}" if slug else w
+    while "-" in slug and slug.rsplit("-", 1)[1] in {"a", "an", "the", "and", "or", "of", "to", "for", "in", "on", "with"}:
+        slug = slug.rsplit("-", 1)[0]
+    parts = [code] if code else []
+    if slug:
+        parts.append(slug)
+    if not code:
+        parts.append(task_id)
+    return f"{kind}/{'-'.join(parts)}"
+
+
 # ---------------------------------------------------------------- board
 
 @dataclasses.dataclass
@@ -475,6 +573,7 @@ class Story:
     repo: str
     default_branch: str
     base: str
+    pinned_branch: str = ""   # the branch this task already uses, from state.json
 
     @property
     def key(self) -> str:
@@ -486,12 +585,17 @@ class Story:
 
     @property
     def branch(self) -> str:
+        return self.pinned_branch or branch_name(self.title, self.task_id)
+
+    @property
+    def legacy_branch(self) -> str:
         return f"claude/task-{self.task_id}"
 
 
 class Board:
-    def __init__(self, td: Todoist, cfg: Config, default_branch: str):
+    def __init__(self, td: Todoist, cfg: Config, default_branch: str, branches: dict | None = None):
         self.td, self.cfg, self.default_branch = td, cfg, default_branch
+        self.branches = branches or {}         # task id -> branch it already uses
         self.ids: dict[str, str] = {}          # section key -> Todoist section id
         self.stories: list[Story] = []         # tasks in the five sections above
         self.others: dict[str, Story] = {}     # every top-level active task, for dependency checks
@@ -514,7 +618,8 @@ class Board:
             story = Story(task_id=t["id"], section=key_by_id.get(t.get("section_id"), ""),
                           title=t["content"], body=t.get("description") or "",
                           added_by=str(t.get("added_by_uid") or ""), repo=self.cfg.repo,
-                          default_branch=self.default_branch, base=self.cfg.base_branch)
+                          default_branch=self.default_branch, base=self.cfg.base_branch,
+                          pinned_branch=self.branches.get(t["id"], ""))
             self.others[story.task_id] = story
             if story.section:
                 self.stories.append(story)
@@ -1297,6 +1402,15 @@ class State:
         if self.data.get(key, {}).pop("resume", None) is not None:
             self.save()
 
+    # The branch a task uses, fixed when work starts, so renaming the task can't orphan its PR.
+    def branches(self) -> dict:
+        return self.data.get("_branches", {})
+
+    def pin_branch(self, task_id: str, branch: str) -> None:
+        if self.branches().get(task_id) != branch:
+            self.data.setdefault("_branches", {})[task_id] = branch
+            self.save()
+
     # Tasks whose PR is merged into develop but not yet released. They count as done for dependencies.
     def is_merged(self, key: str) -> bool:
         return key in self.data.get("_merged", [])
@@ -1309,6 +1423,14 @@ class State:
         if self.is_merged(key):
             self.data["_merged"].remove(key)
             self.save()
+
+    def alerted(self, key: str) -> bool:
+        return key in self.get("alerted", {})
+
+    def mark_alerted(self, key: str) -> None:
+        seen = self.get("alerted", {})
+        seen[key] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        self.put("alerted", dict(list(seen.items())[-300:]))
 
     def get(self, name: str, default):
         return self.data.get(f"_{name}", default)
@@ -1455,14 +1577,14 @@ class Devloop:
         self.state, self.tg = state, tg
         self.label = label or cfg.raw.get("name") or cfg.repo
         self.default_branch = gh.default_branch(cfg.repo)
-        self.board = Board(td, cfg, self.default_branch)
+        self.board = Board(td, cfg, self.default_branch, state.branches())
         self.workdir = Path(cfg.workdir)
         self.stop = False   # set after a Claude failure, so usage limits don't burn through the queue
         self._ollama: bool | None = None
 
     def load(self) -> None:
         """A fresh look at the board. Called at the start of every run or build cycle."""
-        self.board = Board(self.td, self.cfg, self.default_branch)
+        self.board = Board(self.td, self.cfg, self.default_branch, self.state.branches())
         self.board.load()
         self.stop = False
 
@@ -1499,6 +1621,17 @@ class Devloop:
             log(f"telegram: send failed: {type(e).__name__}")
             return []
 
+    def alert(self, key: str, text: str) -> bool:
+        """Send an alert once per key. False when it could not be sent, so the next poll tries again."""
+        if self.state.alerted(key):
+            return True
+        if not self.tg:
+            return True               # nothing to send to; do not ask again every poll
+        if not self.notify(text):
+            return False
+        self.state.mark_alerted(key)
+        return True
+
     def ask(self, s: Story, mode: str, questions: list[dict]) -> None:
         """Questions as a comment (and on Telegram). The task stays in, or goes back to, MVP Backlog."""
         self.td.comment(s.task_id, questions_comment(mode, questions))
@@ -1527,7 +1660,7 @@ class Devloop:
                               f"Last error: `{reason[:300]}`\n\nRun log on the server: `{run_dir}`\n\n"
                               f"Fix the cause and reply with a comment, and I will try again.")
             self.state.clear(s.key)
-            self.notify(f"[{self.label}] {s.title}\nI gave up on {mode} after {count} tries: "
+            self.notify(f"[{self.label}] Needs you: {s.title}\nI gave up on {mode} after {count} tries: "
                         f"{reason[:300]}\n{s.url}")
         else:
             self.board.move(s, revert_to)
@@ -1572,10 +1705,18 @@ class Devloop:
     # ------------------------------------------------------------ sync
 
     def sync_reviews(self) -> None:
+        self.deploys: dict = {"ok": {}, "failed": {}, "late": []}    # filled by sync_merged, sent below
         for s in self.in_section("review"):
             pr = self.gh.find_pr(s.repo, s.branch)
+            if pr is None and s.legacy_branch != s.branch:
+                pr = self.gh.find_pr(s.repo, s.legacy_branch)      # opened before branches were named for the task
+                if pr is not None:
+                    s.pinned_branch = s.legacy_branch
+                    if not self.dry:
+                        self.state.pin_branch(s.task_id, s.legacy_branch)
             if pr is None:
                 log(f"{s.key}: in Review but no PR on {s.branch}")
+                self.drop_preview(s.key)
                 if not self.dry:
                     self.needs_you(s, f"This task is in Review but there is no PR from `{s.branch}`. "
                                       f"Tell me what to do, or move it to Ready to have me implement it.")
@@ -1584,23 +1725,31 @@ class Devloop:
             elif pr["state"] == "open":
                 try:
                     self.verify(s, pr)
+                    self.watch_preview(s, pr)
                 except (ApiError, OSError) as e:      # try again next cycle
                     log(f"{s.key}: could not check #{pr['number']}: {e}")
             elif pr["state"] == "closed":
                 log(f"{s.key}: PR #{pr['number']} closed without merging -> MVP Backlog")
+                self.drop_preview(s.key)
                 if not self.dry:
                     self.needs_you(s, f"#{pr['number']} was closed without merging. Reply with what "
                                       f"should change and I will refine this task again, or move it "
                                       f"to Ready to have me implement it as it is.")
+        self.flush_deploy_alerts()
 
     def sync_merged(self, s: Story, pr: dict) -> None:
         into = pr["base"]["ref"]
         sha = pr.get("merge_commit_sha")
-        released = into == s.default_branch or bool(sha and self.gh.is_ancestor(s.repo, s.default_branch, sha))
-        if released:
+        self.drop_preview(s.key)
+        on_main = into == s.default_branch or bool(sha and self.gh.is_ancestor(s.repo, s.default_branch, sha))
+        if on_main:
+            live = self.production_commit(s, sha)
+            if live is None:
+                return                  # on main, but not confirmed live: the task stays in Review
             log(f"{s.key}: PR #{pr['number']} is on {s.default_branch} -> Live Production")
             if not self.dry:
-                self.td.comment(s.task_id, f"Released: #{pr['number']} is on `{s.default_branch}`.")
+                how = f" and deployed to production as `{live[:12]}`" if live else ""
+                self.td.comment(s.task_id, f"Released: #{pr['number']} is on `{s.default_branch}`{how}.")
                 self.board.move(s, "live")
                 self.state.unmark_merged(s.key)
                 self.state.note("released", f"{self.label}: {s.title}")
@@ -1608,9 +1757,96 @@ class Devloop:
             log(f"{s.key}: PR #{pr['number']} merged into {into}, waiting for a release")
             if not self.dry:
                 self.td.comment(s.task_id, f"Merged into `{into}` by #{pr['number']}. This task moves to "
-                                           f"Live Production once `{into}` is merged into `{s.default_branch}`.")
+                                           f"Live Production once `{into}` is merged into `{s.default_branch}` and deployed to production.")
                 self.state.mark_merged(s.key)
                 self.state.note("merged", f"{self.label}: {s.title} into {into}")
+
+    def production_commit(self, s: Story, sha: str | None) -> str | None:
+        """The production commit that carries this task's merge commit: its sha, '' when this app does
+        not report deployments (require_production_deploy = false), or None while it is not live yet.
+        Failures and a deployment that never shows up are collected for flush_deploy_alerts()."""
+        if not self.cfg.require_production_deploy:
+            return ""
+        if not sha:
+            log(f"{s.key}: merged without a merge commit sha; cannot confirm a deployment")
+            return ""
+        try:
+            p = self.gh.production(s.repo, sha, self.cfg.production_environment)
+        except (ApiError, OSError) as e:      # try again next poll
+            log(f"{s.key}: could not read deployments: {e}")
+            return None
+        if p["state"] == "deployed":
+            self.deploys["ok"].setdefault(p["sha"], {"url": p["url"], "titles": []})["titles"].append(s.title)
+            waiting = self.state.get("deploying", {})
+            if waiting.pop(s.key, None) is not None and not self.dry:
+                self.state.put("deploying", waiting)
+            return p["sha"]
+        if self.dry:
+            return None
+        waiting = self.state.get("deploying", {})
+        first = s.key not in waiting
+        if first:
+            waiting[s.key] = time.time()
+            self.state.put("deploying", waiting)
+            self.td.comment(s.task_id, f"This is on `{s.default_branch}`. It moves to Live Production once a "
+                                       f"production deployment of it succeeds.")
+        if p["state"] == "failed":
+            self.deploys["failed"].setdefault(p["sha"], {"url": p["log_url"], "titles": []})["titles"].append(s.title)
+        elif (time.time() - waiting[s.key]) / 60 >= self.cfg.production_deploy_timeout_min:
+            self.deploys["late"].append((s.key, sha, s.title))
+        return None
+
+    def flush_deploy_alerts(self) -> None:
+        """One message per deployed commit, not one per task."""
+        for sha, d in self.deploys["ok"].items():
+            if self.dry:
+                continue
+            self.notify(f"[{self.label}] Live in production: commit {sha[:12]}\n"
+                        + "\n".join(f"- {t}" for t in d["titles"][:15]) + (f"\n{d['url']}" if d["url"] else ""))
+        for sha, d in self.deploys["failed"].items():
+            self.alert(f"deploy-failed:{sha}",
+                       f"[{self.label}] Needs you: the production deployment of commit {sha[:12]} failed.\n"
+                       + "\n".join(f"- {t}" for t in d["titles"][:15]) + (f"\n{d['url']}" if d["url"] else ""))
+        late = [(k, sha, t) for k, sha, t in self.deploys["late"] if not self.state.alerted(f"deploy-late:{k}:{sha}")]
+        if late:
+            mins = self.cfg.production_deploy_timeout_min
+            sent = self.alert("deploy-late:" + "+".join(f"{k}:{sha}" for k, sha, _ in late),
+                              f"[{self.label}] Needs you: on {self.default_branch} for {mins}+ minutes with no "
+                              f"successful production deployment, so not confirmed live:\n"
+                              + "\n".join(f"- {t}" for _, _, t in late[:15]))
+            if sent:
+                for k, sha, _ in late:
+                    self.state.mark_alerted(f"deploy-late:{k}:{sha}")
+
+    def drop_preview(self, key: str) -> None:
+        previews = self.state.get("previews", {})
+        if previews.pop(key, None) is not None and not self.dry:
+            self.state.put("previews", previews)
+
+    def watch_preview(self, s: Story, pr: dict) -> None:
+        """A verified PR is announced once the preview of that exact commit is ready."""
+        watch = self.state.get("previews", {}).get(s.key)
+        if not watch or watch["pr"] != pr["number"] or self.dry:
+            return
+        head = pr["head"]["sha"]
+        if head != watch["sha"]:       # someone pushed since devloop verified it: not this commit any more
+            self.drop_preview(s.key)
+            return
+        p = self.gh.preview(s.repo, head, self.cfg.production_environment)
+        waited = (time.time() - watch["since"]) / 60
+        if p["state"] == "ready":
+            text = (f"[{self.label}] Ready to test: {s.title}\nPreview: {p['url']}\nPR: {pr['html_url']}")
+        elif p["state"] == "failed":
+            text = (f"[{self.label}] Needs you: the preview of {s.title} failed to deploy, so there is "
+                    f"nothing to test yet.\n{p['log_url'] or pr['html_url']}")
+        elif waited >= self.cfg.preview_timeout_min:
+            text = (f"[{self.label}] Needs you: {s.title} is verified, but no preview appeared after "
+                    f"{int(waited)} minutes. Review it from the PR: {pr['html_url']}")
+        else:
+            return
+        if self.alert(f"preview:{s.key}:{head}", text):
+            self.drop_preview(s.key)
+            self.state.note("preview", f"{self.label}: {s.title} {p.get('url') or pr['html_url']}")
 
     # ------------------------------------------------------------ feedback triage
 
@@ -1861,7 +2097,8 @@ class Devloop:
         if pr is None or pr["state"] != "open":
             body = (f"{result.get('pr_body', '').strip()}\n\n{review_section(rounds)}\n\n{verify}\n\n"
                     f"Todoist: {s.url}\n\nMerging into `{s.base}` does not release it. The task moves to "
-                    f"Live Production after `{s.base}` is merged into `{s.default_branch}`.")
+                    f"Live Production after `{s.base}` is merged into `{s.default_branch}` and a production "
+                    f"deployment of it succeeds.")
             pr = self.gh.open_pr(s.repo, s.branch, s.base, (result.get("pr_title") or msg)[:120], body)
         else:                         # a PR from an earlier try: back to draft until verified again
             self.gh.set_draft(pr, True)
@@ -1901,7 +2138,8 @@ class Devloop:
             log(f"  could not mark #{pr['number']} blocked on GitHub: {e}")
         self.td.comment(s.task_id, f"{pr['html_url']} is blocked: {reason}. It stays a draft.")
         self.state.note("blocked", f"{self.label}: {s.title} {pr['html_url']}: {reason[:200]}")
-        self.notify(f"[{self.label}] {s.title}\nPR blocked: {reason[:300]}\n{pr['html_url']}")
+        self.drop_preview(s.key)
+        self.notify(f"[{self.label}] Needs you: {s.title}\nPR blocked: {reason[:300]}\n{pr['html_url']}")
 
     def verify(self, s: Story, pr: dict) -> None:
         """A draft devloop opened: ready for review once CI passed on the commit it reviewed."""
@@ -1930,7 +2168,11 @@ class Devloop:
                                                      f"it and CI passed ({names}). Ready for your review.")
             self.td.comment(s.task_id, f"{pr['html_url']} is ready for your review: CI passed on `{head[:12]}`.")
             self.state.note("verified", f"{self.label}: {s.title} {pr['html_url']}")
-            self.notify(f"[{self.label}] {s.title}\nReady for your review: CI passed.\n{pr['html_url']}")
+            # Told on Telegram once the preview of this commit is ready (watch_preview), not before:
+            # a PR you cannot open and try yet is not something to act on.
+            previews = self.state.get("previews", {})
+            previews[s.key] = {"pr": pr["number"], "sha": head, "since": time.time()}
+            self.state.put("previews", previews)
         elif state == "failed":
             self.block(s, pr, f"CI failed on `{head[:12]}`: {names}")
         elif waited >= self.cfg.checks_timeout_min:
@@ -1964,6 +2206,8 @@ class Devloop:
         try:
             clone = self.git.sync(s.repo)
             self.git.ensure_base(clone, s)
+            if not self.dry:
+                self.state.pin_branch(s.task_id, s.branch)
             saved = self.state.resume(s.key)
             if saved and (saved["spec"] != spec or not self.git.has_local_branch(clone, s.branch)):
                 self.state.drop_resume(s.key)     # the spec changed, or the branch is gone
@@ -2158,11 +2402,13 @@ class Runner:
         self.cycle(triage=False, refine="all", implement=False)
 
     def run_inbox(self) -> None:
-        """Daytime: Telegram answers and feedback only. No Claude."""
+        """Daytime: Telegram answers and feedback, then a look at the open PRs and deployments, which
+        is what sends 'ready to test' and 'live in production'. Polls outbound; no Claude."""
         if not self.tg:
             log("devloop: Telegram is not set up, so inbox has nothing to do")
             return
         self.poll_telegram()
+        self.cycle(triage=False, refine="", implement=False)
 
     def run_build(self) -> None:
         """Night: loop until build_until. Each cycle: answers, sync, feedback, answered refines, implement."""
@@ -2243,7 +2489,7 @@ def main() -> int:
                          "todoist_project_id and repo come from --config.")
     ap.add_argument("--mode", choices=("all", "refine", "build", "summary", "inbox"), default="all",
                     help="refine (evening), build (night loop), summary (morning), inbox (Telegram "
-                         "only), all (one pass of everything)")
+                         "and PR/deployment alerts, no Claude), all (one pass of everything)")
     ap.add_argument("--dry-run", action="store_true", help="list what would run; change nothing")
     args = ap.parse_args()
 
