@@ -24,7 +24,7 @@ Run every `ob` command as `apc`. Never as root and never as `agent`: the login b
 
 1. Create the users, group, folders and service files without starting anything:
    ```bash
-   ansible-playbook site.yml --tags users,obsidian --ask-become-pass
+   ansible-playbook site.yml -e @local.yml --tags users,obsidian --ask-become-pass
    ```
 2. As `apc`, log in once and list your remote vaults to get their exact names:
    ```bash
@@ -44,7 +44,7 @@ Run every `ob` command as `apc`. Never as root and never as `agent`: the login b
    `ob sync` without `--continuous` pulls once and exits. If you set an end-to-end encryption password, `sync-setup` asks for it.
 4. Start the services. Set `start_ob_sync: true` in `group_vars/all.yml`, then:
    ```bash
-   ansible-playbook site.yml --tags obsidian --ask-become-pass
+   ansible-playbook site.yml -e @local.yml --tags obsidian --ask-become-pass
    ```
 
 If you would rather not use Ansible for step 4, the units are plain systemd files: `sudo systemctl enable --now obsidian-sync-make obsidian-sync-live`.
