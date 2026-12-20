@@ -456,5 +456,15 @@ class ProcessPromptTest(unittest.TestCase):
         self.assertEqual(subprocess.run(["bash", "-n"], input=rendered, text=True, capture_output=True).returncode, 0)
 
 
+class WorkflowFileTest(unittest.TestCase):
+    def test_the_telegram_message_is_wired_in_and_holds_no_real_chat_id(self):
+        path = Path(__file__).resolve().parents[3] / "n8n-workflows" / "raindrop-to-inbox.json"
+        flow = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(flow["connections"]["Process (SSH)"]["main"][0][0]["node"], "Build Telegram message")
+        self.assertEqual(flow["connections"]["Build Telegram message"]["main"][0][0]["node"], "Send to Telegram")
+        telegram = [n for n in flow["nodes"] if n["name"] == "Send to Telegram"][0]
+        self.assertEqual(telegram["parameters"]["chatId"], "REPLACE_WITH_YOUR_TELEGRAM_CHAT_ID")
+
+
 if __name__ == "__main__":
     unittest.main()
