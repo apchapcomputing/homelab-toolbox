@@ -57,6 +57,14 @@ class DispatcherTest(unittest.TestCase):
         r = self.run_request("echo-job post_123-A")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "ran with 1 args: post_123-A"))
 
+    def test_accepts_the_cd_prefix_n8n_adds(self):
+        for prefix in ["cd / ; ", "cd '/' ; ", 'cd "/" ; ', "cd / && ", "cd '/' && ", 'cd "/" && ']:
+            with self.subTest(prefix=prefix):
+                r = self.run_request(prefix + "echo-job")
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, "ran with 0 args:"))
+        r = self.run_request("cd / ; echo-job post_1")
+        self.assertEqual(r.stdout.strip(), "ran with 1 args: post_1")
+
     def test_job_exit_code_comes_through(self):
         self.assertEqual(self.run_request("fail-job").returncode, 7)
 
@@ -84,11 +92,27 @@ class DispatcherTest(unittest.TestCase):
             "echo-job " + "a" * 65,
             " echo-job",
             "echo-job ",
+            "cd /tmp ; echo-job",
+            "cd /etc && echo-job",
+            "cd / ; echo-job ; id",
+            "cd / ; cd / ; echo-job",
+            "cd / ; ",
+            "cd /",
+            "cd / ;echo-job",
+            "cd  / ; echo-job",
+            "cd / ; echo-job\nid",
         ]:
             with self.subTest(request=request):
                 r = self.run_request(request)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertEqual(r.stdout, "")
+
+    def test_refusal_shows_what_was_received(self):
+        r = self.run_request("cd /tmp ; echo-job")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("got cd\\ /tmp\\ \\;\\ echo-job", r.stderr)
+        long = self.run_request("x " * 100)
+        self.assertLess(len(long.stderr), 250)
 
     def test_refuses_unknown_jobs_folders_and_non_executables(self):
         for request in ["nothing", "lib", "not-executable"]:

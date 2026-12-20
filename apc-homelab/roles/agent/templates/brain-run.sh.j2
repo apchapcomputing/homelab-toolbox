@@ -9,13 +9,24 @@
 set -euo pipefail
 
 JOBS="{{ brain_run_dir }}"
-req="${SSH_ORIGINAL_COMMAND:-}"
+original="${SSH_ORIGINAL_COMMAND:-}"
+req="$original"
+
+# n8n's SSH node puts "cd <working directory> ; " in front of the command, and its working
+# directory is "/". Drop exactly that prefix (any other directory is refused below).
+for prefix in "cd / ; " "cd '/' ; " 'cd "/" ; ' "cd / && " "cd '/' && " 'cd "/" && '; do
+  if [[ "$req" == "$prefix"* ]]; then
+    req="${req#"$prefix"}"
+    break
+  fi
+done
 
 # A job name (lowercase letters and dashes), then optionally one space and one argument.
 # Spaces, newlines, quotes, dots, slashes and semicolons all fail this match.
 re='^([a-z][a-z-]{0,39})( ([A-Za-z0-9_-]{1,64}))?$'
 if [[ ! "$req" =~ $re ]]; then
-  echo "brain-run: expected '<job>' or '<job> <argument>' (letters, digits, - and _ only)" >&2
+  # %q prints the request with anything unusual escaped, so a mismatch can be read in n8n.
+  printf "brain-run: expected '<job>' or '<job> <argument>' (letters, digits, - and _ only), got %q\n" "${original:0:80}" >&2
   exit 2
 fi
 job="${BASH_REMATCH[1]}"
