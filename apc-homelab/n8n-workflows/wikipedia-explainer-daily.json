@@ -1,0 +1,492 @@
+{
+  "name": "Wikipedia featured article to Bill Nye explainer task",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 6,
+              "triggerAtMinute": 5
+            }
+          ]
+        }
+      },
+      "id": "c3cde402-4bcd-4d93-b81d-e02e6e2ec59e",
+      "name": "Daily 07:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://en.wikipedia.org/w/api.php?action=featuredfeed&feed=featured&feedformat=rss",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "n8n-bill-nye-explainer/1.0"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "de19f375-ade7-4324-9298-7451a2c6612e",
+      "name": "Fetch Featured Feed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "options": {
+          "explicitArray": false
+        }
+      },
+      "id": "ddc67035-e397-4140-b429-06b37d481665",
+      "name": "Parse Feed XML",
+      "type": "n8n-nodes-base.xml",
+      "typeVersion": 1,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "rss.channel.item",
+        "options": {}
+      },
+      "id": "cedb54ad-909e-4567-9f31-0a0fbfaf8e9b",
+      "name": "Split Feed Items",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.link }}",
+              "operator": {
+                "type": "string",
+                "operation": "contains"
+              },
+              "rightValue": "={{ $now.setZone(\"utc\").toFormat(\"yyyyMMdd\") }}",
+              "id": "39eea2c0-91d2-47ff-a1af-eb1f55bc3ebf"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "997eeb58-13f9-4b95-9bf9-ef45c16a53ab",
+      "name": "Keep Today's Item",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.3,
+      "position": [
+        960,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "article-slug",
+              "name": "slug",
+              "value": "={{ decodeURIComponent($json.description.match(/href=\"[/]wiki[/]([^\"#:]+)\"/)[1]) }}",
+              "type": "string"
+            },
+            {
+              "id": "article-title",
+              "name": "title",
+              "value": "={{ decodeURIComponent($json.description.match(/href=\"[/]wiki[/]([^\"#:]+)\"/)[1]).replace(/_/g, \" \") }}",
+              "type": "string"
+            },
+            {
+              "id": "article-url",
+              "name": "articleUrl",
+              "value": "={{ \"https://en.wikipedia.org/wiki/\" + $json.description.match(/href=\"[/]wiki[/]([^\"#:]+)\"/)[1] }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "c7def22b-d56e-4029-8da9-05b3c63e4e9b",
+      "name": "Extract Article Title",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://en.wikipedia.org/w/api.php",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "action",
+              "value": "query"
+            },
+            {
+              "name": "prop",
+              "value": "extracts"
+            },
+            {
+              "name": "explaintext",
+              "value": "1"
+            },
+            {
+              "name": "titles",
+              "value": "={{ $json.slug }}"
+            },
+            {
+              "name": "format",
+              "value": "json"
+            },
+            {
+              "name": "formatversion",
+              "value": "2"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "n8n-bill-nye-explainer/1.0"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "b9562317-9af0-4a85-a6f5-13e249bcdda6",
+      "name": "Fetch Full Article",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1440,
+        0
+      ]
+    },
+    {
+      "id": "d4468f74-8536-4a36-b740-9f9e2879e89b",
+      "name": "Build file",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// The article is data. This only turns it into one plain text file for the Dell's `explain` job.\nconst title = $('Extract Article Title').first().json.title;\nconst url = $('Extract Article Title').first().json.articleUrl;\nconst page = $input.first().json.query?.pages?.[0];\nconst text = String(page?.extract ?? '').trim();\nif (!text) throw new Error('Wikipedia returned no text for ' + title);\nconst id = new Date().toISOString().slice(0, 10).replace(/-/g, '');\nconst oneLine = (s) => String(s).replace(/[\\r\\n]+/g, ' ').trim();\nreturn [{ json: { id, filename: `explain-${id}.txt`, title, articleUrl: url, file: `Title: ${oneLine(title)}\\nUrl: ${oneLine(url)}\\n\\n${text.slice(0, 40000)}\\n` } }];"
+      }
+    },
+    {
+      "id": "99c8192f-ea35-47f9-a7ee-445c60019a09",
+      "name": "Make file",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        1920,
+        0
+      ],
+      "parameters": {
+        "operation": "toText",
+        "sourceProperty": "file",
+        "options": {
+          "encoding": "utf8",
+          "fileName": "={{ $json.filename }}"
+        }
+      }
+    },
+    {
+      "id": "ec457f01-e6f4-4e87-8fd8-009cef6afad8",
+      "name": "Write to inbox",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        2160,
+        0
+      ],
+      "parameters": {
+        "operation": "write",
+        "fileName": "=/inbox/{{ $binary.data.fileName }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "b6f71f99-dcef-4502-99fe-b54dc8936e42",
+      "name": "Explain (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        2400,
+        0
+      ],
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "=explain {{ $('Build file').first().json.id }}"
+      },
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "id": "Lr6fvRcQLuqd3J22",
+          "name": "SSH Private Key n8n_to_agent"
+        }
+      }
+    },
+    {
+      "id": "c6f547bd-4791-4632-b602-31cfd19ed002",
+      "name": "Explained?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2640,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "explain-ok",
+              "leftValue": "={{ $json.code === 0 && String($json.stdout || '').trim() !== '' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "727da634-8869-4f8a-b800-4c338f49f9ef",
+      "name": "Explain failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        2880,
+        140
+      ],
+      "parameters": {
+        "errorMessage": "={{ 'explain failed (exit ' + $json.code + '): ' + String($json.stderr || $json.error || 'no output') }}"
+      }
+    },
+    {
+      "parameters": {
+        "project": {
+          "__rl": true,
+          "mode": "id",
+          "value": "6hp2f8gFPW5gFWQf"
+        },
+        "content": "=Explainer: {{ $('Build file').first().json.title }} (Wikipedia featured article, {{ $now.setZone(\"utc\").toFormat(\"LLL d yyyy\") }})",
+        "options": {
+          "description": "=Wikipedia featured article: {{ $('Build file').first().json.articleUrl }}\n\n{{ $json.stdout }}",
+          "priority": 3
+        }
+      },
+      "id": "f6897c7a-c183-4aad-a5c3-c7c911311920",
+      "name": "Create p2 Todoist Task",
+      "type": "n8n-nodes-base.todoist",
+      "typeVersion": 2.2,
+      "position": [
+        2880,
+        -120
+      ],
+      "credentials": {
+        "todoistApi": {
+          "id": "D96A1IClxkGuBtRs",
+          "name": "Todoist account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily 07:00": {
+      "main": [
+        [
+          {
+            "node": "Fetch Featured Feed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Featured Feed": {
+      "main": [
+        [
+          {
+            "node": "Parse Feed XML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Feed XML": {
+      "main": [
+        [
+          {
+            "node": "Split Feed Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Feed Items": {
+      "main": [
+        [
+          {
+            "node": "Keep Today's Item",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keep Today's Item": {
+      "main": [
+        [
+          {
+            "node": "Extract Article Title",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Article Title": {
+      "main": [
+        [
+          {
+            "node": "Fetch Full Article",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Full Article": {
+      "main": [
+        [
+          {
+            "node": "Build file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build file": {
+      "main": [
+        [
+          {
+            "node": "Make file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Make file": {
+      "main": [
+        [
+          {
+            "node": "Write to inbox",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write to inbox": {
+      "main": [
+        [
+          {
+            "node": "Explain (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Explain (SSH)": {
+      "main": [
+        [
+          {
+            "node": "Explained?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Explained?": {
+      "main": [
+        [
+          {
+            "node": "Create p2 Todoist Task",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Explain failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "pinData": {},
+  "active": false
+}

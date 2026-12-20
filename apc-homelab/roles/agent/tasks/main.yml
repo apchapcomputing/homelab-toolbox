@@ -71,7 +71,7 @@
     mode: "0755"
   loop: "{{ brain_run_jobs }}"
 
-- name: Helper code for the vault review and newsletters jobs
+- name: Helper code for the vault review, newsletters and explain jobs
   ansible.builtin.copy:
     src: "{{ item }}"
     dest: "{{ brain_run_dir }}/lib/{{ item }}"
@@ -81,6 +81,7 @@
   loop:
     - vault_review.py
     - newsletters.py
+    - explain.py
 
 - name: Look for jobs that are installed but no longer listed
   ansible.builtin.find:

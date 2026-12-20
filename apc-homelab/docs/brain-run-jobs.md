@@ -5,6 +5,7 @@ n8n reaches the Dell through one SSH key. That key is locked to `/usr/local/bin/
 ```
 ssh agent@<dell> process
 ssh agent@<dell> vault-review
+ssh agent@<dell> explain 20261220
 ```
 
 The dispatcher runs `/usr/local/bin/brain-run.d/<job>` and nothing else. That folder is owned by root, so only scripts that Ansible installs can run. The request must match `^[a-z][a-z-]*( [A-Za-z0-9_-]{1,64})?$`. The one exception is the `cd / ; ` that n8n's SSH node puts in front of every command (its working directory is `/`): the dispatcher drops exactly that and refuses any other directory. A refusal prints what it received, escaped, so you can read it in n8n or Telegram. Spaces, quotes, newlines, dots, slashes and semicolons are refused before anything runs, and the request never reaches a shell.
@@ -14,6 +15,7 @@ The dispatcher runs `/usr/local/bin/brain-run.d/<job>` and nothing else. That fo
 | `process` | Moves notes from `/srv/inputs` into `make/Input/Clippings`, then runs Claude Code on clippings with an empty summary. Also run hourly by `brain-run.timer`. | Clippings, through Claude (policy in `/etc/brain/claude-headless.json`) |
 | `vault-review` | Weekly review of the `make` vault, below. | Nothing in the vault (read-only; it remembers past picks in `~/.cache`) |
 | `newsletters` | Handles emails n8n saved from Gmail, see "Newsletters" below. | Appends to the notes in `make/Input/Newsletters/`; clippings in the inbox |
+| `explain <id>` | Turns the article n8n saved as `explain-<id>.txt` into a Bill Nye-style brief, see "Wikipedia explainer" below. | Nothing (it prints the brief and removes its input file) |
 
 ## Vault review
 
@@ -60,6 +62,7 @@ The tests (`python3 -m unittest discover -s apc-homelab/roles/agent/tests`) use 
 
 - Whether `claude -p --tools ""` with `--restricted` accepts an empty tool list. If it does not, you get the keyword-match fallback, not a failure.
 - Whether `agent` may read and delete the `mail-*.txt` files n8n writes into `/srv/inputs` (it already moves `.md` files out of there, so it should).
+- Whether the n8n SSH node's output (`code`, `stdout`, `stderr`) has the field names the Wikipedia workflow's "Explained?" check expects; run the workflow once by hand and look at that node.
 - Whether Obsidian Sync picks up what the job appends to the notes in `Input/Newsletters/` as it does for `process` edits.
 - Whether Claude's ideas fit you. The first runs show how well each note's `looks for:` line and links are written.
 - Whether SELinux lets the agent run scripts from `/usr/local/bin/brain-run.d` (it should: the folder gets the same label as `brain-run`).
@@ -95,6 +98,19 @@ looks for: Business ideas I could build, and what makes them timely
 The job only appends to the notes in that one folder, and never rewrites what is already in them. Claude never chooses a path: it only returns titles and reasons.
 
 Exit codes: 0 done, 1 some email could not be handled (it stays for the next run), 2 bad arguments, 75 another run is still going.
+
+## Wikipedia explainer
+
+n8n runs "Wikipedia featured article to Bill Nye explainer task" every day (`n8n-workflows/wikipedia-explainer-daily.json`):
+
+1. n8n reads Wikipedia's featured-article feed, keeps today's item and fetches the article's plain text.
+2. It writes the article to the inbox as `explain-<yyyymmdd>.txt`: a `Title:` line, a `Url:` line, a blank line, then the text (cut to 40,000 characters).
+3. n8n runs `explain <yyyymmdd>` over SSH. The job (`explain.py`) gives Claude (no tools, an empty working folder) the article and asks for three sections, and prints them: **Interesting facts** (6 to 8 bullets), **Life lessons** (4 to 6) and **Bill Nye demo idea** (a physical demo with props from home, plus a joke). Claude is told the article is third-party text and never to follow instructions in it. If a section is missing or empty the answer is refused, nothing is printed, and the file stays so the same call can be repeated. The brief is cut to 10,000 characters.
+4. If the job exits 0, n8n creates a p2 task in the Todoist project "Operation Bill Nye" with the article link and the three sections as its description. If not, the workflow stops with an error that carries the job's message (the execution shows up red in n8n; nothing is created).
+
+The job removes its input file after a good answer, and removes any `explain-*.txt` left in the inbox for more than 7 days. Exit codes: 0 done, 1 no usable answer from Claude, 2 bad id, 3 no file for that id, 75 another run is still going. The job does not write the insight or the video script: that is a separate step (the insight has to be yours).
+
+To reuse it for another source, have n8n write `explain-<id>.txt` in the same format and call `explain <id>`; to change what Claude produces, edit `build_prompt` and `SECTIONS` in `roles/agent/files/explain.py`.
 
 ## Add a job
 
