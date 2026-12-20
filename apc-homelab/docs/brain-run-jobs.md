@@ -15,7 +15,7 @@ The dispatcher runs `/usr/local/bin/brain-run.d/<job>` and nothing else. That fo
 | `process` | Moves notes from `/srv/inputs` into `make/Input/Clippings`, then runs Claude Code on clippings with an empty summary. Also run hourly by `brain-run.timer`. | Clippings, through Claude (policy in `/etc/brain/claude-headless.json`) |
 | `vault-review` | Weekly review of the `make` vault, below. | Nothing in the vault (read-only; it remembers past picks in `~/.cache`) |
 | `newsletters` | Handles emails n8n saved from Gmail, see "Newsletters" below. | Appends to the notes in `make/Input/Newsletters/`; clippings in the inbox |
-| `explain <id>` | Turns the article n8n saved as `explain-<id>.txt` into a Bill Nye-style brief, see "Wikipedia explainer" below. | Nothing (it prints the brief and removes its input file) |
+| `explain <id>` | Turns the article n8n saved as `explain-<id>.txt` into a short brief, see "Wikipedia explainer" below. | Nothing (it prints the brief and removes its input file) |
 
 ## Vault review
 
@@ -105,8 +105,8 @@ n8n runs "Wikipedia featured article to Bill Nye explainer task" every day (`n8n
 
 1. n8n reads Wikipedia's featured-article feed, keeps today's item and fetches the article's plain text.
 2. It writes the article to the inbox as `explain-<yyyymmdd>.txt`: a `Title:` line, a `Url:` line, a blank line, then the text (cut to 40,000 characters).
-3. n8n runs `explain <yyyymmdd>` over SSH. The job (`explain.py`) gives Claude (no tools, an empty working folder) the article and asks for three sections, and prints them: **Interesting facts** (6 to 8 bullets), **Life lessons** (4 to 6) and **Bill Nye demo idea** (a physical demo with props from home, plus a joke). Claude is told the article is third-party text and never to follow instructions in it. If a section is missing or empty the answer is refused, nothing is printed, and the file stays so the same call can be repeated. The brief is cut to 10,000 characters.
-4. If the job exits 0, n8n creates a p2 task in the Todoist project "Operation Bill Nye" with the article link and the three sections as its description. If not, the workflow stops with an error that carries the job's message (the execution shows up red in n8n; nothing is created).
+3. n8n runs `explain <yyyymmdd>` over SSH. The job (`explain.py`) gives Claude (no tools, an empty working folder) the article and asks for two sections, and prints them: **Interesting facts** (6 to 8 bullets) and **Life lessons** (4 to 6). Claude is told the article is third-party text and never to follow instructions in it. If a section is missing or empty the answer is refused, nothing is printed, and the file stays so the same call can be repeated. The brief is cut to 10,000 characters.
+4. If the job exits 0, n8n creates a p2 task in the Todoist project "Operation Bill Nye" with the article link and the two sections as its description. If not, the workflow stops with an error that carries the job's message (the execution shows up red in n8n; nothing is created).
 
 The job removes its input file after a good answer, and removes any `explain-*.txt` left in the inbox for more than 7 days. Exit codes: 0 done, 1 no usable answer from Claude, 2 bad id, 3 no file for that id, 75 another run is still going. The job does not write the insight or the video script: that is a separate step (the insight has to be yours).
 
