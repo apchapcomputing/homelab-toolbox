@@ -32,13 +32,13 @@ Exit codes: 0 done, 2 bad arguments, 3 no notes in the folders, 75 another revie
 
 ### Set it up
 
-1. On the Dell, as `apc`: apply the role.
+1. 💻 On your PC, in this repo's `apc-homelab` folder, with the branch checked out: apply the role.
 
    ```
-   ansible-playbook site.yml --tags agent
+   ansible-playbook site.yml -e @local.yml --tags agent --ask-become-pass
    ```
 
-2. On the Dell, as `agent` (type `agent` in your `apc` shell): try each job by hand, the way the dispatcher does.
+2. 🖥️ On the Dell, as `agent` (type `agent` in your `apc` shell): try each job by hand, the way the dispatcher does.
 
    ```
    SSH_ORIGINAL_COMMAND=process /usr/local/bin/brain-run
@@ -47,7 +47,7 @@ Exit codes: 0 done, 2 bad arguments, 3 no notes in the folders, 75 another revie
 
    The second one prints the digest. If it says `keyword match only`, Claude did not give a usable answer: the line before it on stderr says why.
 
-3. In n8n: Workflows, Import from file, `apc-homelab/n8n-workflows/vault-review-weekly.json`. Pick the `brain-run on rhel10-dell` SSH credential on the SSH node, add the Telegram credential and your chat id on the last node, press Execute Workflow once, then activate it.
+3. 💻 In n8n (in your browser): Workflows, Import from file, `apc-homelab/n8n-workflows/vault-review-weekly.json`. Pick the `brain-run on rhel10-dell` SSH credential on the SSH node, add the Telegram credential and your chat id on the last node, press Execute Workflow once, then activate it.
 
 ### Not checked yet
 
@@ -60,5 +60,5 @@ The tests (`python3 -m unittest discover -s apc-homelab/roles/agent/tests`) use 
 
 1. Write `roles/agent/templates/brain-run-jobs/<name>.sh.j2`. Use lowercase letters and dashes in the name. Check `$#` at the top if the job takes no argument, and take its own lock.
 2. Add `<name>` to `brain_run_jobs` in `group_vars/all.yml`.
-3. Run `ansible-playbook site.yml --tags agent`. Ansible also removes scripts for jobs you take off the list.
+3. 💻 On your PC, apply the role again (the command in "Set it up", step 1). Ansible also removes scripts for jobs you take off the list.
 4. Prefer jobs that print text and let n8n do the writing. A job that writes into the vault should write to one folder and say so in the table above.
