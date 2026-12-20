@@ -7,7 +7,8 @@ line of the note is the sender's address (or a whole domain, such as @example.co
 mail file the job looks at the sender:
 
 * a sender with a note there is read by Claude (no tools), which keeps the ideas that fit what the
-  note says it looks for and the notes it links to; they are appended to that same note;
+  note says it looks for and your interests (a line n8n writes into every mail file, plus any
+  notes the newsletter's note links to); they are appended to that same note;
 * any other sender becomes a clipping in the inbox, which the `process` job files as before.
 
 The mail file is deleted once it is handled. If Claude fails it stays and is retried next run.
@@ -39,6 +40,7 @@ MAX_BODY = 40000
 DEFAULT_FOCUS = "practical notes, tips and ideas worth collecting"  # when a note has no `looks for:` line
 MAX_LINKED_NOTES = 5      # notes pulled in through the links in a newsletter's note
 MAX_LINKED_CHARS = 6000   # per linked note
+MAX_INTERESTS = 4000      # the interests line n8n puts in each mail file
 
 
 def log(message):
@@ -191,6 +193,8 @@ def find_source(sources, address):
 
 def build_prompt(source, mail):
     h = mail["headers"]
+    # My interests: the one line n8n writes into every mail file, plus any notes this newsletter links to.
+    interests = "\n\n".join(t for t in (h.get("interests", "")[:MAX_INTERESTS].strip(), source["interests"]) if t)
     return (
         "You help me keep the good ideas from a newsletter.\n\n"
         "WHAT I CARE ABOUT (my own notes; they may also list topics I am NOT interested in, so never keep an idea that is mainly about one of those):\n%s\n\n"
@@ -205,7 +209,7 @@ def build_prompt(source, mail):
         'Answer with only JSON: {"ideas": [{"title": "a short name, 10 words at most", '
         '"why": "one sentence: what it is, and why it fits me"}]}\n\n'
         "=== EMAIL ===\nFrom: %s\nSubject: %s\n\n%s\n=== END OF EMAIL ===\n"
-    ) % (source["interests"] or "(nothing written yet: use your judgment about what a curious builder would want to keep)",
+    ) % (interests or "(nothing written yet: use your judgment about what a curious builder would want to keep)",
          source["focus"] or DEFAULT_FOCUS, MAX_IDEAS, h.get("from", ""), h.get("subject", ""), mail["body"])
 
 
