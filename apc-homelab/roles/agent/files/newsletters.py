@@ -2,14 +2,16 @@
 """Handles newsletters that n8n saved from Gmail. Run by `brain-run newsletters`.
 
 n8n writes every email carrying the "Input Ingestion" label to the inbox folder as
-`mail-<id>.txt`. For each one this script looks at the sender in `Input/Newsletters.md`:
+`mail-<id>.txt`. Each newsletter has one note in the vault folder `Input/Newsletters/`; the first
+line of the note is the sender's address (or a whole domain, such as @example.com). For each
+mail file the job looks at the sender:
 
-* a sender listed under "Sources" is read by Claude (no tools), which keeps the ideas that fit
-  "What I care about"; they are appended to ONE file per newsletter, `Input/<name>.md`;
+* a sender with a note there is read by Claude (no tools), which keeps the ideas that fit
+  "What I care about"; they are appended to that same note;
 * any other sender becomes a clipping in the inbox, which the `process` job files as before.
 
 The mail file is deleted once it is handled. If Claude fails it stays and is retried next run.
-Claude never chooses a path: the file name comes from the sources list and is checked here.
+Claude never chooses a path: the job only ever appends to the notes in that one folder.
 Exit codes: 0 done, 1 some mail could not be handled (it stays for the next run), 2 bad arguments.
 """
 import argparse
@@ -30,26 +32,16 @@ DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 ADDRESS = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 URL_QUERY = re.compile(r"(https?://[^\s)\]>\"'?]+)\?[^\s)\]>\"']*")
 NOISE_LINE = re.compile(r"unsubscribe|manage (your )?(email )?preferences|view (this email )?in (your )?browser", re.I)
-NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,59}$")
-RESERVED = {"newsletters", "clippings", "claude", "agents", "+ guide", "platforms"}
-CONFIG_NAME = "Newsletters.md"
+FOLDER = "Newsletters"          # inside the vault's Input folder
+ABOUT_NAME = "What I care about.md"  # in that folder; never a newsletter
+LOOKS_FOR = re.compile(r"^looks for:\s*(.+)$", re.I | re.M)
 MAX_IDEAS = 5
 MAX_BODY = 40000
 
-STARTER = """# Newsletters
-
-Emails you label "Input Ingestion" in Gmail are read by the `newsletters` job. A sender listed
-under Sources gets one file in this folder, and Claude adds the ideas that fit "What I care about".
-Any other sender is saved as a clipping, as before.
-
-To add a newsletter, add a line under Sources: `- sender address | file name | what to look for`.
-A sender can also be a whole domain, such as `@example.com`. The job only adds to files it created.
-
-## What I care about
-<!-- A few lines about your projects and interests, and what makes an idea worth keeping. -->
-
-## Sources
-- notifications@mail.ideabrowser.com | Ideabrowser | Business ideas I could build, and what makes them timely
+ABOUT_STARTER = """<!-- A few lines about your projects and interests, and what makes an idea worth keeping.
+The `newsletters` job gives this text to Claude for every newsletter in this folder. Notes in this
+folder: first line = the sender's address (or a domain like @example.com). Optional line:
+looks for: what to pick out of that newsletter. Claude's picks are added below. -->
 """
 
 
@@ -88,32 +80,56 @@ def mail_date(headers):
     return m.group(0) if m else datetime.date.today().isoformat()
 
 
-# ---------------------------------------------------------------- the config note
+# ---------------------------------------------------------------- the newsletter notes
 
-def parse_config(text):
-    """(sources, interests, problems). A source is {"sender", "name", "focus"}."""
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
-    sources, problems, section, care = [], [], "", []
-    for line in text.splitlines():
-        heading = re.match(r"^##\s+(.*?)\s*$", line)
-        if heading:
-            section = heading.group(1).lower()
+def note_sender(text):
+    """The sender a newsletter note is for: a `newsletter:`, `sender:` or `from:` property if the
+    note starts with frontmatter, else its first line. An address or a domain, in lowercase."""
+    lines = text.lstrip("\ufeff").splitlines()
+    candidate = ""
+    if lines and lines[0].strip() == "---":
+        for line in lines[1:]:
+            if line.strip() == "---":
+                break
+            key, _, value = line.partition(":")
+            if key.strip().lower() in ("newsletter", "sender", "from") and value.strip():
+                candidate = value.strip()
+                break
+    else:
+        candidate = next((ln.strip() for ln in lines if ln.strip()), "")
+    candidate = candidate.strip("<>*- \t\"'`").lower()
+    if ADDRESS.fullmatch(candidate) or re.fullmatch(r"@?[a-z0-9.-]+\.[a-z]{2,}", candidate):
+        return candidate
+    return ""
+
+
+def load_sources(folder):
+    """(sources, interests, problems) from the notes in Input/Newsletters/. A source is
+    {"sender", "name", "focus", "path"}; the name is the note's file name."""
+    folder = Path(folder)
+    sources, problems, seen = [], [], {}
+    for path in sorted(folder.glob("*.md"), key=lambda q: q.name.lower()):
+        if path.name.lower() == ABOUT_NAME.lower() or path.name.startswith("."):
             continue
-        if section == "what i care about":
-            care.append(line)
-        elif section == "sources" and line.lstrip().startswith("- "):
-            parts = [p.strip() for p in line.lstrip()[2:].split("|")]
-            sender = parts[0].lower().lstrip("<").rstrip(">")
-            name = parts[1] if len(parts) > 1 else ""
-            if len(parts) < 2 or not sender or not name:
-                problems.append("ignored a source line (need sender | file name): %s" % line.strip()[:80])
-            elif not (ADDRESS.fullmatch(sender) or re.fullmatch(r"@?[a-z0-9.-]+\.[a-z]{2,}", sender)):
-                problems.append("ignored a source with a bad sender: %s" % sender[:60])
-            elif not NAME_OK.match(name) or name.lower() in RESERVED or name.endswith("."):
-                problems.append("ignored a source with a bad file name: %s" % name[:60])
-            else:
-                sources.append({"sender": sender, "name": name, "focus": parts[2] if len(parts) > 2 else ""})
-    return sources, "\n".join(care).strip(), problems
+        if path.is_symlink() or path.resolve().parent != folder.resolve():
+            problems.append("ignored %s: not a plain file in the folder" % path.name)
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        sender = note_sender(text)
+        if not sender:
+            problems.append("ignored %s: the first line should be the sender's address" % path.name)
+            continue
+        if sender in seen:
+            problems.append("ignored %s: %s is already used by %s" % (path.name, sender, seen[sender]))
+            continue
+        seen[sender] = path.name
+        look = LOOKS_FOR.search(text)
+        sources.append({"sender": sender, "name": path.stem, "path": path, "focus": look.group(1).strip() if look else ""})
+    about = folder / ABOUT_NAME
+    interests = ""
+    if about.is_file() and not about.is_symlink():
+        interests = re.sub(r"<!--.*?-->", "", about.read_text(encoding="utf-8", errors="replace"), flags=re.S).strip()
+    return sources, interests, problems
 
 
 def find_source(sources, address):
@@ -179,28 +195,20 @@ def parse_ideas(answer):
 
 # ---------------------------------------------------------------- writing
 
-def digest_header(name, sender):
-    return "---\nnewsletter: %s\n---\n# %s\n\nIdeas pulled from this newsletter by the `newsletters` job, newest last.\n" % (sender, name)
-
-
-def append_ideas(input_dir, source, mail_id, date, subject, link, ideas):
-    """Appends one entry to Input/<name>.md. Returns False if this mail is already in the file.
-    Raises ValueError if a file of that name exists and was not made by this job."""
-    path = Path(input_dir) / (source["name"] + ".md")
-    existing = path.read_text(encoding="utf-8", errors="replace") if path.exists() else None
-    if existing is not None:
-        if not re.match(r"\A---\nnewsletter:", existing):
-            raise ValueError("Input/%s.md exists and was not made by this job; not touching it" % source["name"])
-        if "<!-- mail:%s -->" % mail_id in existing:
-            return False
+def append_ideas(source, mail_id, date, subject, link, ideas):
+    """Appends one entry to the newsletter's note. Returns False if this mail is already in it."""
+    path = Path(source["path"])
+    existing = path.read_text(encoding="utf-8", errors="replace")
+    if "<!-- mail:%s -->" % mail_id in existing:
+        return False
     lines = ["", "## %s · %s" % (date, tidy(subject, 120) or "Untitled"), "> [!danger] Generated"]
     lines += ["> - **%s**%s" % (i["title"], (": " + i["why"]) if i["why"] else "") for i in ideas]
     if link:
         lines += [">", "> [Open the email](%s)" % link]
     lines += ["<!-- mail:%s -->" % mail_id, ""]
     with open(path, "a", encoding="utf-8") as fh:
-        if existing is None:
-            fh.write(digest_header(source["name"], source["sender"]))
+        if existing and not existing.endswith("\n"):
+            fh.write("\n")
         fh.write("\n".join(lines))
     return True
 
@@ -234,7 +242,7 @@ def write_clipping(inbox, mail, mail_id, date):
 
 # ---------------------------------------------------------------- main
 
-def handle(path, args, sources, interests, input_dir):
+def handle(path, args, sources, interests):
     """One mail file. Returns a short description of what happened, or raises."""
     mail = parse_mail(path.read_text(encoding="utf-8", errors="replace"))
     mail["body"] = clean_body(mail["body"])
@@ -254,7 +262,7 @@ def handle(path, args, sources, interests, input_dir):
         raise RuntimeError("no usable answer from Claude")
     if not ideas:
         return "%s: nothing worth keeping" % source["name"]
-    added = append_ideas(input_dir, source, mail_id, date, h.get("subject", ""), h.get("link", ""), ideas)
+    added = append_ideas(source, mail_id, date, h.get("subject", ""), h.get("link", ""), ideas)
     return "%s: %s" % (source["name"], ("%d idea(s) added" % len(ideas)) if added else "already there")
 
 
@@ -274,12 +282,14 @@ def main(argv=None):
         return 2
     os.umask(0o002)  # files in the vault are group-writable, so Obsidian Sync can change them
 
-    config = input_dir / CONFIG_NAME
-    if not config.exists():
-        with open(config, "x", encoding="utf-8") as fh:
-            fh.write(STARTER)
-        print("created Input/%s with the Ideabrowser source" % CONFIG_NAME)
-    sources, interests, problems = parse_config(config.read_text(encoding="utf-8", errors="replace"))
+    folder = input_dir / FOLDER
+    folder.mkdir(exist_ok=True)
+    about = folder / ABOUT_NAME
+    if not about.exists():
+        with open(about, "x", encoding="utf-8") as fh:
+            fh.write(ABOUT_STARTER)
+        print("created Input/%s/%s" % (FOLDER, ABOUT_NAME))
+    sources, interests, problems = load_sources(folder)
     for p in problems:
         log(p)
 
@@ -288,12 +298,12 @@ def main(argv=None):
         print("no newsletters waiting")
         return 0
     if sources and not interests:
-        log('Input/%s has nothing under "What I care about" yet, so Claude keeps the strongest ideas' % CONFIG_NAME)
+        log('Input/%s/%s is empty, so Claude keeps the strongest ideas' % (FOLDER, ABOUT_NAME))
 
     failed = 0
     for f in files[:args.limit]:
         try:
-            result = handle(f, args, sources, interests, input_dir)
+            result = handle(f, args, sources, interests)
         except (OSError, ValueError, RuntimeError) as exc:
             failed += 1
             log("%s: %s (kept for the next run)" % (f.name, exc))

@@ -13,7 +13,7 @@ The dispatcher runs `/usr/local/bin/brain-run.d/<job>` and nothing else. That fo
 |---|---|---|
 | `process` | Moves notes from `/srv/inputs` into `make/Input/Clippings`, then runs Claude Code on clippings with an empty summary. Also run hourly by `brain-run.timer`. | Clippings, through Claude (policy in `/etc/brain/claude-headless.json`) |
 | `vault-review` | Weekly review of the `make` vault, below. | Nothing in the vault (read-only; it remembers past picks in `~/.cache`) |
-| `newsletters` | Handles emails n8n saved from Gmail, see "Newsletters" below. | One file per listed newsletter in `make/Input/` (appends only), `Input/Newsletters.md` (created once), and clippings in the inbox |
+| `newsletters` | Handles emails n8n saved from Gmail, see "Newsletters" below. | Appends to the notes in `make/Input/Newsletters/`; creates `What I care about.md` there once; clippings in the inbox |
 
 ## Vault review
 
@@ -60,7 +60,7 @@ The tests (`python3 -m unittest discover -s apc-homelab/roles/agent/tests`) use 
 
 - Whether `claude -p --tools ""` with `--restricted` accepts an empty tool list. If it does not, you get the keyword-match fallback, not a failure.
 - Whether `agent` may read and delete the `mail-*.txt` files n8n writes into `/srv/inputs` (it already moves `.md` files out of there, so it should).
-- Whether Obsidian Sync picks up changes the job makes to `Input/<name>.md` as it does for `process` edits.
+- Whether Obsidian Sync picks up what the job appends to the notes in `Input/Newsletters/` as it does for `process` edits.
 - Whether Claude's ideas fit you. The first runs show how well "What I care about" is written.
 - Whether SELinux lets the agent run scripts from `/usr/local/bin/brain-run.d` (it should: the folder gets the same label as `brain-run`).
 
@@ -69,29 +69,30 @@ The tests (`python3 -m unittest discover -s apc-homelab/roles/agent/tests`) use 
 Label an email "Input Ingestion" in Gmail and the n8n workflow "Gmail label to inbox" (`n8n-workflows/gmail-label-to-inbox.json`, every 8 hours) picks it up:
 
 1. n8n fetches the full email (up to 20 per run, read or unread), writes it to the inbox as `mail-<id>.txt` and removes the label. The file is the queue: if anything later fails, it stays there and the next run retries it.
-2. n8n runs `brain-run newsletters`. For each file the job looks at the sender in `Input/Newsletters.md`:
-   - **Listed under Sources:** Claude (no tools) reads the email and keeps up to 5 ideas that fit "What I care about". They are appended to one file for that newsletter, `Input/<file name>.md`, inside a `> [!danger] Generated` callout with a link back to the email. The same email is never added twice. If nothing fits, nothing is written.
-   - **Not listed:** the email becomes a clipping in the inbox, as before.
+2. n8n runs `brain-run newsletters`. For each file the job looks at the sender:
+   - **A note in `Input/Newsletters/` has that sender:** Claude (no tools) reads the email and keeps the ideas that fit "What I care about" (usually 1 to 3, never more than 5). They are appended to that same note inside a `> [!danger] Generated` callout, with a link back to the email. The same email is never added twice. If nothing fits, nothing is written.
+   - **No note:** the email becomes a clipping in the inbox, as before.
 3. n8n runs `process`, which files the clippings.
 
 Tracking links and unsubscribe lines are removed before Claude sees an email: query strings are cut from every link, because tokens and tracking live there.
 
 ### Add a newsletter
 
-Edit `Input/Newsletters.md` in Obsidian. The job creates it the first time it runs, with Ideabrowser as the first source. No Ansible run is needed.
+In Obsidian, make a note in `Input/Newsletters/`. Its name is the newsletter's name, and its first line is the sender:
 
 ```
-## What I care about
-A few lines: your projects, interests, what makes an idea worth keeping. Used for every newsletter.
-
-## Sources
-- notifications@mail.ideabrowser.com | Ideabrowser | Business ideas I could build, and what makes them timely
-- @example.com | Example Weekly | Tips about writing
+notifications@mail.ideabrowser.com
+looks for: Business ideas I could build, and what makes them timely
 ```
 
-Each line is `sender | file name | what to look for`. The sender is an address, or a domain such as `@example.com` (an exact address wins over a domain). The file name becomes `Input/<file name>.md`; letters, digits, spaces, `.`, `_`, `(`, `)` and `-` only. A line that does not fit is ignored and the reason is logged. Then label that newsletter's emails "Input Ingestion" in Gmail (a Gmail filter on the sender does it automatically).
+- The first line is an address, or a whole domain such as `@example.com` (an exact address wins over a domain). A note can instead start with frontmatter that has a `newsletter:`, `sender:` or `from:` property.
+- `looks for:` is optional. It tells Claude what to pick out of that newsletter.
+- Each sender can have only one note. Notes with no sender on the first line, notes in subfolders, hidden files and symlinks are ignored, and the reason is logged.
+- Then label that newsletter's emails "Input Ingestion" in Gmail (a Gmail filter on the sender does it automatically).
 
-The job only appends to files it created (they start with a `newsletter:` property). If `Input/<file name>.md` already exists as one of your own notes, the job refuses to touch it and leaves the email queued, so pick another name. Claude never chooses a path: it only returns titles and reasons, and the file name comes from the sources list.
+`Input/Newsletters/What I care about.md` holds a few lines about your projects and interests. The job creates it the first time it runs and never overwrites it. Claude gets that text for every newsletter. While it is empty, Claude just keeps the strongest ideas.
+
+The job only appends to the notes in that one folder, and never rewrites what is already in them. Claude never chooses a path: it only returns titles and reasons.
 
 Exit codes: 0 done, 1 some email could not be handled (it stays for the next run), 2 bad arguments, 75 another run is still going.
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Managed by Ansible (apc-homelab).
 # Job for `brain-run newsletters` (n8n's "Gmail label to inbox" calls it before `process`).
-# Handles the mail-*.txt files n8n saved from Gmail: a sender listed in Input/Newsletters.md
-# gets its ideas appended to one file in Input/; any other sender becomes a clipping in the inbox.
+# Handles the mail-*.txt files n8n saved from Gmail: a sender with a note in Input/Newsletters/
+# gets its ideas appended to that note; any other sender becomes a clipping in the inbox.
 set -euo pipefail
 
 [[ $# -eq 0 ]] || { echo "newsletters: takes no argument" >&2; exit 2; }
