@@ -48,6 +48,7 @@ brain_run_dir: /usr/local/bin/brain-run.d
 brain_run_jobs:
   - process
   - vault-review
+  - newsletters
 # Weekly vault review (docs/brain-run-jobs.md). Folders to pick the note of the week from,
 # comma-separated, relative to the vault. vault_review_exclude lists top-level folders to
 # leave out of the link graph entirely (for example Templates). vault_review_pick_skip lists

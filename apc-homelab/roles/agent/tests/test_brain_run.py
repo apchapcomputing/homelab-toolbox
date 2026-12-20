@@ -258,5 +258,42 @@ class VaultReviewJobTest(unittest.TestCase):
         self.assertEqual(self.call("vault-review now").returncode, 2)
 
 
+class NewslettersJobTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        jobs = root / "jobs"
+        (jobs / "lib").mkdir(parents=True)
+        files = Path(__file__).resolve().parents[1] / "files"
+        for name in ("vault_review.py", "newsletters.py"):
+            (jobs / "lib" / name).write_text((files / name).read_text())
+        self.inbox, self.input = root / "inbox", root / "vaults" / "make" / "Input"
+        self.inbox.mkdir()
+        self.input.mkdir(parents=True)
+        write_script(jobs / "newsletters", render("brain-run-jobs/newsletters.sh.j2", {
+            "brain_run_dir": jobs, "inbox_dir": self.inbox, "vault_root": root / "vaults", "vault_name": "make",
+            "claude_bin": "", "claude_headless_settings": "",
+        }))
+        self.dispatcher = root / "brain-run"
+        write_script(self.dispatcher, render("brain-run.sh.j2", {"brain_run_dir": jobs}))
+        self.home = root / "home"
+        self.home.mkdir()
+
+    def call(self, request):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "SSH_ORIGINAL_COMMAND": request}
+        return subprocess.run([str(self.dispatcher)], env=env, capture_output=True, text=True)
+
+    def test_runs_through_the_dispatcher_and_turns_an_unlisted_sender_into_a_clipping(self):
+        (self.inbox / "mail-1.txt").write_text("From: A <a@blog.example>\nSubject: Hello\nDate: 2026-12-18T00:00:00Z\n\nBody text.\n")
+        r = self.call("cd / ; newsletters")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(p.name for p in self.inbox.iterdir()), ["Hello.md"])
+        self.assertTrue((self.input / "Newsletters").is_dir())
+
+    def test_takes_no_argument(self):
+        self.assertEqual(self.call("newsletters now").returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
