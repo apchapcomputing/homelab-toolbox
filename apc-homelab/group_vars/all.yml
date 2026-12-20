@@ -43,6 +43,18 @@ obsidian_vaults:
 vault_git_ignore:
   - live/
 inbox_dir: /srv/inputs
+# n8n's SSH key runs /usr/local/bin/brain-run, which only starts a script from this root-owned
+# folder. To add a job: write roles/agent/templates/brain-run-jobs/<name>.sh.j2 and list it here.
+brain_run_dir: /usr/local/bin/brain-run.d
+brain_run_jobs:
+  - process
+  - vault-review
+# Weekly vault review (docs/brain-run-jobs.md). Folders to pick the note of the week from,
+# comma-separated, relative to the vault. The report goes in vault_review_out_dir and that
+# folder is left out of the link graph, as are the folders in vault_review_exclude.
+vault_review_folders: "Resources,To Organize"
+vault_review_out_dir: Reviews
+vault_review_exclude: ""
 claude_bin: /home/agent/.local/bin/claude
 claude_headless_settings: /etc/brain/claude-headless.json
 # Remote Control: the folder sessions start in, and the name shown in claude.ai/code.

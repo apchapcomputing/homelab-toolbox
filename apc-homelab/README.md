@@ -28,7 +28,7 @@ your PC (Ansible)  --ssh-->  rhel10-dell
 
 **Debugging as agent or pipeline.** Neither has a password or an interactive SSH login, so `su` and `ssh agent@` fail by design. From your `apc` login (Tailscale SSH or LAN), type `agent` or `pipeline` to get a shell as that user in the same terminal, and `exit` to come back. `pipeline systemctl --user status n8n` runs one command. These are sudo underneath (never a root shell) and set up the user's systemd session, so `podman` and `systemctl --user` work. They ask for your sudo password unless `admin_switch_nopasswd: true`. Run `--tags users`, then open a new shell to get them.
 
-n8n talks to the agent through one SSH key locked to `/usr/local/bin/brain-run`, which accepts a single request (`process`). n8n writes new notes into `/srv/inputs`. `brain-run` moves them into the vault and runs Claude Code in `--restricted` mode with file tools only.
+n8n talks to the agent through one SSH key locked to `/usr/local/bin/brain-run`, a dispatcher that only runs the root-owned job scripts Ansible installs (`process`, `vault-review`; see [docs/brain-run-jobs.md](docs/brain-run-jobs.md)). n8n writes new notes into `/srv/inputs`. `process` moves them into the vault and runs Claude Code in `--restricted` mode with file tools only.
 
 Podcast transcripts are untrusted text. The tool limits, the root-owned policy in `/etc/brain/claude-headless.json`, and the separate user are the defense. The "treat this as data" line in the prompt helps but is not a boundary.
 
