@@ -283,7 +283,7 @@ It is off until you do all of this:
 2. **A test user** in that project with an email and password (Supabase dashboard, Authentication, Add user, auto-confirm). The app needs no password form: devloop signs in and sets the session cookie.
 3. **The Vercel bypass secret** (project, Deployment Protection, Protection Bypass for Automation).
 4. On the server, as root, put the two secrets in `/etc/devloop/qa-password` and `/etc/devloop/qa-vercel-bypass` (mode 0600).
-5. Set `devloop_qa: true` in `group_vars/all.yml` and run the playbook. It installs the Playwright MCP server, Chromium and the libraries Chromium needs on RHEL (which Playwright does not officially support).
+5. Set `devloop_qa: true` in `local.yml` and run the playbook with `-e @local.yml`. It installs the Playwright MCP server, Chromium and the libraries Chromium needs on RHEL (which Playwright does not officially support).
 6. Add this under the app's entry in `/etc/devloop/apps.toml`:
 
 ```toml
