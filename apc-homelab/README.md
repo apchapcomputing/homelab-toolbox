@@ -28,7 +28,7 @@ your PC (Ansible)  --ssh-->  rhel10-dell
 
 **Debugging as agent or pipeline.** Neither has a password or an interactive SSH login, so `su` and `ssh agent@` fail by design. From your `apc` login (Tailscale SSH or LAN), type `agent` or `pipeline` to get a shell as that user in the same terminal, and `exit` to come back. `pipeline systemctl --user status n8n` runs one command. These are sudo underneath (never a root shell) and set up the user's systemd session, so `podman` and `systemctl --user` work. They ask for your sudo password unless `admin_switch_nopasswd: true`. Run `--tags users`, then open a new shell to get them.
 
-n8n talks to the agent through one SSH key locked to `/usr/local/bin/brain-run`, which accepts a single request (`process`). n8n writes new notes into `/srv/inputs`. `brain-run` moves them into the vault and runs Claude Code in `--restricted` mode with file tools only.
+n8n talks to the agent through one SSH key locked to `/usr/local/bin/brain-run`, a dispatcher that only runs the root-owned job scripts Ansible installs (`process`, `vault-review`; see [docs/brain-run-jobs.md](docs/brain-run-jobs.md)). n8n writes new notes into `/srv/inputs`. `process` moves them into the vault and runs Claude Code in `--restricted` mode with file tools only.
 
 Podcast transcripts are untrusted text. The tool limits, the root-owned policy in `/etc/brain/claude-headless.json`, and the separate user are the defense. The "treat this as data" line in the prompt helps but is not a boundary.
 
@@ -49,8 +49,8 @@ The full step-by-step for this box, from a clean repo to a working pipeline, is 
 ## Run it
 
 ```bash
-ansible-playbook site.yml --check --diff --ask-become-pass   # look first
-ansible-playbook site.yml --ask-become-pass
+ansible-playbook site.yml -e @local.yml --check --diff --ask-become-pass   # look first
+ansible-playbook site.yml -e @local.yml --ask-become-pass
 ```
 
 Run a single role with `--tags base`, `--tags pipeline`, and so on.
@@ -118,9 +118,9 @@ In n8n, add an SSH credential: host `host.containers.internal`, user `agent`, au
 
 A fourth container in the pod turns a URL into a raw clipping note (captions, or yt-dlp and Whisper). n8n only calls it. See [docs/fetcher.md](docs/fetcher.md).
 
-Claude Remote Control can run as a systemd service so it survives closed terminals, crashes and reboots, and keeps a debug log. Set `start_claude_rc: true` once `claude` is logged in as the agent. See [docs/claude-remote-control.md](docs/claude-remote-control.md).
+Claude Remote Control can run as a systemd service so it survives closed terminals, crashes and reboots, and keeps a debug log. Set `start_claude_rc: true` in `local.yml` once `claude` is logged in as the agent. See [docs/claude-remote-control.md](docs/claude-remote-control.md).
 
-devloop works through Todoist boards with Claude Code: it refines the backlog at 6 PM, builds from 11 PM to 7 AM (code, review passes, fixes, a PR into `develop`), and sends a summary at 7:30 AM. Questions and feedback can go through Telegram. It needs a GitHub token, a Todoist token and the agent's Claude login, then `start_devloop: true`. See [docs/devloop.md](docs/devloop.md).
+devloop works through Todoist boards with Claude Code: it refines the backlog at 6 PM, builds from 11 PM to 7 AM (code, review passes, fixes, a PR into `develop`), and sends a summary at 7:30 AM. Questions and feedback can go through Telegram. It needs a GitHub token, a Todoist token and the agent's Claude login, then `start_devloop: true` in `local.yml`. See [docs/devloop.md](docs/devloop.md).
 
 ## Checks after a run
 

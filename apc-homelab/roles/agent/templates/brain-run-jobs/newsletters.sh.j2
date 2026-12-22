@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Managed by Ansible (apc-homelab).
+# Job for `brain-run newsletters` (n8n's "Gmail label to inbox" calls it before `process`).
+# Handles the mail-*.txt files n8n saved from Gmail: a sender with a note in Input/Newsletters/
+# gets its ideas appended to that note; any other sender becomes a clipping in the inbox.
+set -euo pipefail
+
+[[ $# -eq 0 ]] || { echo "newsletters: takes no argument" >&2; exit 2; }
+
+# One run at a time. A second caller waits: n8n would rather wait than skip its emails.
+mkdir -p "$HOME/.cache"
+exec 9>"$HOME/.cache/brain-run-newsletters.lock"
+flock -w 3000 9 || { echo "newsletters: another run is still going" >&2; exit 75; }
+
+exec python3 "{{ brain_run_dir }}/lib/newsletters.py" \
+  --inbox "{{ inbox_dir }}" \
+  --vault "{{ vault_root }}/{{ vault_name }}" \
+  --claude-bin "{{ claude_bin }}" \
+  --settings "{{ claude_headless_settings }}"

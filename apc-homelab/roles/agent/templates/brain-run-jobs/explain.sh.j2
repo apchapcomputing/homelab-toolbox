@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Managed by Ansible (apc-homelab).
+# Job for `brain-run explain <id>` (n8n's Wikipedia explainer workflow calls it).
+# Reads explain-<id>.txt from the inbox (n8n saved an article there), has Claude write two
+# short sections about it (plus real ties to the notes in Input/Insights, if any), and prints
+# them for n8n to put in a Todoist task. Reads the vault; writes nothing to it.
+set -euo pipefail
+
+[[ $# -eq 1 ]] || { echo "explain: needs one id (letters, digits, - and _)" >&2; exit 2; }
+[[ "$1" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || { echo "explain: bad id" >&2; exit 2; }
+
+# One run at a time. A second caller waits: n8n would rather wait than skip its article.
+mkdir -p "$HOME/.cache"
+exec 9>"$HOME/.cache/brain-run-explain.lock"
+flock -w 900 9 || { echo "explain: another run is still going" >&2; exit 75; }
+
+exec python3 "{{ brain_run_dir }}/lib/explain.py" \
+  --inbox "{{ inbox_dir }}" \
+  --id "$1" \
+  --vault "{{ vault_root }}/{{ vault_name }}" \
+  --claude-bin "{{ claude_bin }}" \
+  --settings "{{ claude_headless_settings }}"

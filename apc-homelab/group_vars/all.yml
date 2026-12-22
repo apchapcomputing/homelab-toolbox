@@ -15,7 +15,6 @@ timezone: America/New_York
 # Run state. Flip these to true as the manual steps in the README get done.
 start_pipeline: false     # after the Podman secrets exist
 start_ob_sync: false      # after `ob login` and `ob sync-setup` as the admin user (docs/obsidian-sync.md)
-start_claude_rc: false    # after `claude` is logged in as the agent and the trust prompt is accepted in claude_rc_dir
 
 # Containers. Pin real tags before the first start.
 n8n_version: "2.43.5"
@@ -48,6 +47,27 @@ obsidian_vaults:
 vault_git_ignore:
   - live/
 inbox_dir: /srv/inputs
+# n8n's SSH key runs /usr/local/bin/brain-run, which only starts a script from this root-owned
+# folder. To add a job: write roles/agent/templates/brain-run-jobs/<name>.sh.j2 and list it here.
+brain_run_dir: /usr/local/bin/brain-run.d
+brain_run_jobs:
+  - process
+  - vault-review
+  - newsletters
+  - explain
+  - raindrop
+# Weekly vault review (docs/brain-run-jobs.md). Folders to pick the note of the week from,
+# comma-separated, relative to the vault. vault_review_exclude lists top-level folders to
+# leave out of the link graph entirely (for example Templates). vault_review_pick_skip lists
+# tool files that are never picked as the note of the week (they can still be suggested as
+# links): a file name pattern such as SKILL.md or _*, or a path pattern such as */skills/*.
+# The job writes nothing to the vault.
+vault_review_folders: "Resources,To Organize"
+vault_review_exclude: ""
+vault_review_pick_skip: "SKILL.md,CLAUDE.md,AGENTS.md,README.md,_*,*/skills/*,*/Templates*/*"
+# Raindrop to Clippings (docs/brain-run-jobs.md): bookmarks handled per run, newest first. Each
+# one is fetched and later summarised by Claude, so a big collection arrives over several runs (a first import of ~120 bookmarks takes about five).
+raindrop_per_run: 25
 claude_bin: /home/agent/.local/bin/claude
 claude_headless_settings: /etc/brain/claude-headless.json
 # Remote Control: the folder sessions start in, and the name shown in claude.ai/code.
@@ -57,9 +77,6 @@ claude_rc_name: "{{ host_short }}"
 # devloop: refine at 6 PM, build 11 PM to 7 AM, summary at 7:30 AM, from Todoist (docs/devloop.md).
 devloop_user: "{{ agent_user }}"   # shares the agent's login; the service hides the vaults, ~/.ssh and ~/.config/gh from it
 devloop_claude_bin: "/home/{{ devloop_user }}/.local/bin/claude"
-start_devloop: false      # after both token files exist and `claude` is logged in as the devloop user
-# Only the FIRST apps.toml: Ansible writes /etc/devloop/apps.toml once and never overwrites it.
-# To add or change an app later, edit that file on the box (docs/devloop.md), not this list.
 devloop_apps:
   - { name: Questward, todoist_project_id: "6j7pj4VXmg4GCq4R", repo: Minimap-Studio/Questward }   # id is in the project's Todoist URL
 devloop_trusted_uids: []  # only for a project shared with other people (applies to every app)
@@ -87,8 +104,6 @@ devloop_review_passes: [qe, prodsec, devops, ux]   # devops/ux only when the cha
 # Job names from the app repo's CI; [] = every check on the commit. Per app: required_checks in apps.toml.
 devloop_required_checks: ["Tests passed"]
 devloop_checks_timeout_min: 60
-devloop_telegram_chat_id: 0   # docs/devloop.md, "Telegram"; 0 = no Telegram
-devloop_telegram_user_id: 0
 devloop_ollama_url: ""        # e.g. http://<gpu-pc tailscale name>:11434; "" = Claude for everything
 devloop_ollama_model: ""      # a tool-calling model with 64k+ context, e.g. qwen3.5
 devloop_local_modes: [review, triage]

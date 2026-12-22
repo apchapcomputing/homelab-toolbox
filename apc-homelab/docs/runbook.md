@@ -31,16 +31,12 @@ If the tailnet name does not resolve, put the Dell's Tailscale IP (`tailscale ip
 ## 3. The key n8n uses to reach the agent
 
 ```bash
-# PC, inside apc-homelab/ (both files are git-ignored)
+# PC, inside apc-homelab/ (the key files and local.yml are git-ignored)
 ssh-keygen -t ed25519 -f n8n_to_agent -N ""
-printf 'n8n_ssh_pubkey: "%s"\n' "$(cat n8n_to_agent.pub)" > local.yml
-# your real names live only here, never in the repo (it is public):
-cat >> local.yml <<'YML'
-ts_fqdn: rhel10-dell.<your-tailnet>.ts.net
-github_backup_url: git@github.com:<you>/<your-vault-repo>.git
-YML
+cp local.example.yml local.yml
+cat n8n_to_agent.pub        # copy this line into n8n_ssh_pubkey in local.yml
 ```
-Edit those two lines to your real values. In the commands below, replace `your-tailnet` with your tailnet name as well.
+Edit `local.yml`: set `n8n_ssh_pubkey`, `ts_fqdn` and `github_backup_url` to your real values. Leave the switches below them `false` until their doc says to turn them on; the roles have no defaults for them, so a missing one stops the play with `'start_devloop' is undefined`. In the commands below, replace `your-tailnet` with your tailnet name as well.
 
 ## 4. One-time fixes on the Dell (it was set up by hand)
 
