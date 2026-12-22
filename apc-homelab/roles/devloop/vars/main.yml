@@ -11,5 +11,5 @@ devloop_schedule:
     when: morning summary on Telegram
     calendar: "*-*-* {{ devloop_summary_at }}:00 {{ devloop_timezone }}"
   - mode: inbox
-    when: Telegram answers and feedback
+    when: Telegram answers and feedback, preview and deployment alerts
     calendar: "*:0/{{ devloop_inbox_every_min }}"

@@ -86,7 +86,7 @@ devloop_refine_at: "18:00"
 devloop_build_at: "23:00"
 devloop_build_until: "07:00"
 devloop_summary_at: "07:30"
-devloop_inbox_every_min: 15   # Telegram answers and feedback during the day; no Claude
+devloop_inbox_every_min: 15   # Telegram answers and feedback, and the preview/deployment alerts, during the day; no Claude
 devloop_build_poll_min: 10
 devloop_max_refine: 3         # per build cycle
 devloop_max_implement: 1
