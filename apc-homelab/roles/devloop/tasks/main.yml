@@ -10,6 +10,30 @@
     name: [git, nodejs, npm, python3, bubblewrap, socat]
     state: present
 
+# Pinned: preview QA denies some of its tools by name, so check those names when you raise it.
+- name: Playwright MCP server for preview QA
+  ansible.builtin.command: npm install --global @playwright/mcp@0.0.88
+  register: devloop_mcp_install
+  changed_when: "'added' in devloop_mcp_install.stdout or 'changed' in devloop_mcp_install.stdout"
+  when: devloop_qa | bool
+
+# Playwright does not support RHEL, so it cannot install these itself.
+- name: Libraries the preview QA browser needs
+  ansible.builtin.dnf:
+    name: [alsa-lib, at-spi2-atk, at-spi2-core, atk, cups-libs, libXcomposite, libXdamage, libXfixes,
+           libXrandr, mesa-libgbm]
+    state: present
+  when: devloop_qa | bool
+
+- name: Browser for preview QA, in the devloop user's cache
+  ansible.builtin.command: >-
+    node /usr/local/lib/node_modules/@playwright/mcp/node_modules/playwright-core/cli.js install chromium
+  become: true
+  become_user: "{{ devloop_user }}"
+  register: devloop_browser_install
+  changed_when: "'downloaded' in devloop_browser_install.stdout"
+  when: devloop_qa | bool
+
 - name: Claude Code cache directory for the devloop user
   ansible.builtin.file:
     path: "/home/{{ devloop_user }}/.cache"
@@ -36,6 +60,14 @@
   ansible.builtin.copy:
     src: devloop.py
     dest: /usr/local/bin/devloop
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The preview QA browser check
+  ansible.builtin.copy:
+    src: qa_smoke.js
+    dest: /usr/local/bin/devloop-qa-smoke.js
     owner: root
     group: root
     mode: "0755"
@@ -83,6 +115,13 @@
   loop_control:
     label: "{{ item.item }}"
   when: not item.stat.exists
+
+# Optional, for preview QA.
+- name: Are the preview QA secrets in place?
+  ansible.builtin.stat:
+    path: "/etc/devloop/{{ item }}"
+  loop: [qa-password, qa-vercel-bypass]
+  register: devloop_qa_secrets
 
 # Optional. Without it devloop runs the same, minus the messages.
 - name: Is the Telegram bot token in place?
