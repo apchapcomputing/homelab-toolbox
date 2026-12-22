@@ -267,3 +267,35 @@ The test ran devloop against a fake Todoist, a fake GitHub, a local git remote a
 - Todoist `POST /tasks` with `project_id` and `section_id`, which triage uses to add fix tasks.
 - The verification gate against real GitHub: opening a PR as a draft (`"draft": true`), the GraphQL `markPullRequestReadyForReview` and `convertPullRequestToDraft` calls, reading `/commits/<sha>/check-runs` and `/status` with a fine-grained token, and adding the `devloop: blocked` label. The response shapes of the two reads were checked against this repo's runs; the rest ran against fakes.
 - That `npm ci` and the test commands in `allowed_bash` are enough for your apps. Add patterns to `DEFAULTS["allowed_bash"]` in `devloop.py` if Claude reports a blocked command.
+
+## Preview QA
+
+After CI passes, the next build cycle tests the PR's Vercel preview, signed in as a test user, in two steps:
+
+1. **Browser check** (no Claude). It opens `/dashboard` and every same-site page linked from it, and fails on a server error (any 5xx), a failed Supabase request, an uncaught page error, a page that answers 4xx, or error text such as "Could not load". It only loads pages; it clicks nothing.
+2. **QA session** (only when step 1 is clean). A separate Claude session uses the app in a browser against the task's spec. It has the browser and nothing else.
+
+The full report is a comment on the Todoist task (the PR only says passed or blocked, since it may be public). A medium or high problem gets one fix session with the usual review, then CI and QA again. A second failure blocks the PR. Only PRs devloop opened and verified are tested.
+
+It is off until you do all of this:
+
+1. **A database.** A separate test project is safest. To use the live one during development, set `allow_production_db = true` below. The test user's records stay in it, and the QA session is told to change only records named "QA...", which is an instruction rather than a guarantee; row-level security is what keeps it out of other users' data. With a shared database, a PR that adds a migration can fail because the migration is not applied yet: devloop reports that and does not try to fix it.
+2. **A test user** in that project with an email and password (Supabase dashboard, Authentication, Add user, auto-confirm). The app needs no password form: devloop signs in and sets the session cookie.
+3. **The Vercel bypass secret** (project, Deployment Protection, Protection Bypass for Automation).
+4. On the server, as root, put the two secrets in `/etc/devloop/qa-password` and `/etc/devloop/qa-vercel-bypass` (mode 0600).
+5. Set `devloop_qa: true` in `group_vars/all.yml` and run the playbook. It installs the Playwright MCP server, Chromium and the libraries Chromium needs on RHEL (which Playwright does not officially support).
+6. Add this under the app's entry in `/etc/devloop/apps.toml`:
+
+```toml
+[apps.qa]
+supabase_url = "https://<ref>.supabase.co"
+anon_key = "<that project's anon key>"
+email = "qa@example.com"
+preview_host_suffix = "-<your vercel team slug>.vercel.app"
+production_supabase_ref = "<production ref>"
+# allow_production_db = true            # supabase_url may be the production project
+# paths = ["/dashboard"]                # where the browser check starts
+# journeys = "Optional extra journeys to run on every PR."
+```
+
+The browser runs outside Claude's sandbox and can reach the internet.

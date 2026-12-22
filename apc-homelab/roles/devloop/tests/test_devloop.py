@@ -4,6 +4,7 @@ and Claude are fakes.
 Run: python3 -m unittest discover -s apc-homelab/roles/devloop/tests
 """
 
+import threading
 import datetime as dt
 import importlib.util
 import sys
@@ -860,6 +861,139 @@ class Alerts(Base):
         self.assertEqual(len(self.tg.sent), 1)
 
 
+class PreviewQA(Alerts):
+    QA = {"supabase_url": "https://testtesttesttesttest.supabase.co", "anon_key": "a", "email": "q@x",
+          "preview_host_suffix": "-team.vercel.app", "production_supabase_ref": "prodprodprodprodprod"}
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.raw["qa"] = self.QA
+        self.broken: list[dict] = []
+        for name, value in (("qa_browser_state", lambda *a: {"cookies": []}),
+                            ("qa_smoke", lambda *a: (["/dashboard"], self.broken)),
+                            ("read_secret", lambda *a, **k: "s")):
+            self.addCleanup(setattr, dl, name, getattr(dl, name))
+            setattr(dl, name, value)
+
+    def ready(self):
+        pr = self.verified_pr()
+        self.poll()                                   # CI passed: queued for QA
+        self.gh.previews[pr["head"]["sha"]] = {"state": "ready", "url": "https://a-team.vercel.app"}
+        return pr
+
+    def test_pass_is_reported_once(self):
+        pr = self.ready()
+        self.replies["qa"] = {"outcome": "pass", "summary": "all good", "findings": []}
+        self.loop.qa()
+        self.loop.qa()
+        self.assertEqual(self.modes().count("qa"), 1)
+        self.assertFalse(pr["draft"])
+        self.assertTrue(any("Preview QA passed" in c for c in self.gh.pr_comments))
+
+    def test_failure_gets_one_fix_then_blocks_without_publishing_details(self):
+        pr = self.ready()
+        self.replies["qa"] = {"outcome": "fail", "summary": "broken",
+                              "findings": [{"severity": "high", "issue": "SECRET-DETAIL"}]}
+
+        def fix(prompt, local):
+            self.git.porcelain = " M src/a.ts\n"
+            return {"outcome": "done", "commit_message": "fix: qa"}
+        self.replies["fix"] = fix
+        push = self.git.push
+
+        def pushed(clone, branch):                    # GitHub moves the PR head with the push
+            push(clone, branch)
+            pr["head"]["sha"] = self.git.sha
+        self.git.push = pushed
+        self.loop.qa()
+        self.assertIn("fix", self.modes())
+        self.assertTrue(pr["draft"])                  # back to draft until CI passes again
+        self.assertNotIn("devloop: blocked", self.gh.labels)
+        self.poll()
+        self.gh.previews[self.git.sha] = {"state": "ready", "url": "https://a-team.vercel.app"}
+        self.loop.load()
+        self.loop.qa()
+        self.assertEqual(self.modes().count("qa"), 2)
+        self.assertEqual(self.modes().count("fix"), 1)
+        self.assertTrue(pr["draft"])
+        self.assertIn("devloop: blocked", self.gh.labels)
+        self.assertFalse(any("SECRET-DETAIL" in c for c in self.gh.pr_comments))
+
+
+    def test_a_server_error_fails_without_a_qa_session(self):
+        self.ready()
+        self.broken = [{"severity": "high", "file": "/dashboard", "issue": "GET /dashboard answered 500"}]
+        self.replies["fix"] = {"outcome": "needs_human", "questions": []}
+        self.loop.qa()
+        self.assertNotIn("qa", self.modes())
+        self.assertIn("fix", self.modes())
+        self.assertIn("devloop: blocked", self.gh.labels)
+
+    def test_shared_database_with_new_migrations_is_reported_not_fixed(self):
+        self.cfg.raw["qa"] = {**self.QA, "allow_production_db": True}
+        self.ready()
+        self.broken = [{"severity": "high", "file": "/dashboard", "issue": "GET /dashboard answered 500"}]
+        self.loop.adds_migrations = lambda s, pr: True
+        self.loop.qa()
+        self.assertNotIn("fix", self.modes())
+        self.assertNotIn("devloop: blocked", self.gh.labels)
+        self.assertTrue(any("migrations" in m for m in map(str, self.tg.sent)))
+
+
+class RunLock(unittest.TestCase):
+    def test_a_timed_run_waits_and_the_inbox_does_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            held, mine = open(f"{d}/lock", "w"), open(f"{d}/lock", "w")
+            self.addCleanup(held.close)
+            self.addCleanup(mine.close)
+            self.assertTrue(dl.take_lock(held, 0))
+            self.assertFalse(dl.take_lock(mine, 0))
+            release = threading.Timer(0.2, held.close)
+            release.start()
+            self.assertTrue(dl.take_lock(mine, 10))
+            release.join()
+
+
+class QALogin(unittest.TestCase):
+    def setUp(self):
+        self.sent = []
+        self.built_for = "testtesttesttesttest"
+        self.addCleanup(setattr, dl, "fetch", dl.fetch)
+
+        def fake(url, headers, data=None):
+            self.sent.append(url)
+            if "token" in url:
+                return 200, '{"access_token":"%s"}' % ("x" * 3000), []
+            return 200, f'"https://{self.built_for}.supabase.co"', []
+        dl.fetch = fake
+
+    def state(self, url="https://a-team.vercel.app", **over):
+        return dl.qa_browser_state({**PreviewQA.QA, **over}, url, "bypass", "pw")
+
+    def test_session_is_chunked_into_cookies(self):
+        names = [c["name"] for c in self.state()["cookies"]]
+        self.assertEqual(names, ["sb-testtesttesttesttest-auth-token.0", "sb-testtesttesttesttest-auth-token.1"])
+
+    def test_refuses_a_preview_on_the_production_database(self):
+        self.built_for = "prodprodprodprodprod"
+        with self.assertRaisesRegex(RuntimeError, "not testing it"):
+            self.state()
+        self.assertFalse([u for u in self.sent if "token" in u])
+
+    def test_production_database_needs_an_explicit_opt_in(self):
+        self.built_for = "prodprodprodprodprod"
+        url = "https://prodprodprodprodprod.supabase.co"
+        with self.assertRaisesRegex(RuntimeError, "allow_production_db"):
+            self.state(supabase_url=url)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.state(supabase_url=url, allow_production_db=True)["cookies"])
+
+    def test_sends_no_secret_to_another_host(self):
+        with self.assertRaisesRegex(RuntimeError, "not one of"):
+            self.state(url="https://evil.vercel.app")
+        self.assertEqual(self.sent, [])
+
+
 class DeploymentReading(unittest.TestCase):
     """GitHub.preview and GitHub.production against canned API answers."""
 
@@ -869,6 +1003,8 @@ class DeploymentReading(unittest.TestCase):
         def rest(method, path, body=None):
             if "/statuses" in path:
                 return statuses[int(path.split("/deployments/")[1].split("/")[0])]
+            if "/status?" in path:
+                return {"statuses": []}
             return deps
         gh.rest = rest
         gh.is_ancestor = lambda repo, branch, sha: (branch, sha) in ancestors
@@ -887,6 +1023,26 @@ class DeploymentReading(unittest.TestCase):
         self.assertEqual(self.gh([], {}).preview("o/r", sha, "Production")["state"], "waiting")
         prod = [{"id": 1, "sha": sha, "environment": "Production"}]
         self.assertEqual(self.gh(prod, {1: self.st("success")}).preview("o/r", sha, "Production")["state"], "waiting")
+
+    def test_vercel_status_and_bot_comment_stand_in_for_deployments(self):
+        sha, url = "a" * 40, "https://app-git-x-team.vercel.app"
+        state, author = ["success"], [{"login": "vercel[bot]", "type": "Bot"}]
+
+        def rest(method, path, body=None):
+            if "/deployments" in path:
+                return []
+            if "/status?" in path:
+                return {"statuses": [{"context": "Vercel", "state": state[0]}]}
+            if path.endswith("/pulls"):
+                return [{"number": 3, "state": "open", "head": {"sha": sha}}]
+            return [{"user": author[0], "body": f"[Preview]({url})"}]
+        gh = dl.GitHub.__new__(dl.GitHub)
+        gh.rest = rest
+        self.assertEqual(gh.preview("o/r", sha, "Production")["url"], url)
+        author[0] = {"login": "stranger", "type": "User"}       # anyone can comment on a public repo
+        self.assertEqual(gh.preview("o/r", sha, "Production")["state"], "waiting")
+        state[0] = "pending"
+        self.assertEqual(gh.preview("o/r", sha, "Production")["state"], "waiting")
 
     def test_production_needs_a_successful_deploy_of_a_commit_that_contains_the_change(self):
         m = "m" * 40
