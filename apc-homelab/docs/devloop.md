@@ -1,6 +1,6 @@
 # devloop
 
-`devloop` works through your Todoist boards with Claude Code, on a daily schedule. It refines rough tasks into specs, writes the code, has read-only reviewers check it, fixes what they find, and opens a PR into `develop`. You review the PR and merge it into `develop`, run the app, and merge `develop` into `main` when you release. devloop never merges anything.
+`devloop` works through your Todoist boards with Claude Code, on a daily schedule. It refines rough tasks into specs, writes the code, has read-only reviewers check it, fixes what they find, and opens a draft PR into `develop`. The PR becomes ready for review only when the reviewers approved its exact commit and the repo's own CI passed on that commit. You review the PR and merge it into `develop`, run the app, and merge `develop` into `main` when you release. devloop never merges anything.
 
 ## The daily cycle
 
@@ -28,14 +28,14 @@ MVP Backlog ──refine──▶ Ready ──code, review, fix──▶ Review 
 
 `v1 Backlog`, `v2 Backlog` and any other section are never touched. Drag a task into **MVP Backlog** when you want it worked on.
 
-**Review** holds a task from the moment its PR opens until the code is released. It means "the next move is yours": review the PR, merge it, run it, release it. A task moves to **Live Production** only once its PR's merge commit is on `main`.
+**Review** holds a task from the moment its PR opens until the code is released. A draft PR there is still being verified, or is blocked (see "Verification" below). It means "the next move is yours": review the PR, merge it, run it, release it. A task moves to **Live Production** only once its PR's merge commit is on `main`.
 
 There are no labels. **"Needs your attention" means the task is in MVP Backlog and the newest comment on it is devloop's.** devloop's comments start with `🤖 devloop:`. It skips a backlog task while that comment is the newest, so it never asks twice. To answer, **add a comment**, or **reply to the question on Telegram**: devloop posts your reply on the task as a comment starting `📱 From Telegram:`. The next run sees it and refines again.
 
 ## What it does each run (or build cycle)
 
 1. **Sync.** For each task in Review, find the PR from `claude/task-<id>`.
-   - Open: nothing.
+   - Open, and devloop is waiting on its CI: check the PR's commit (see "Verification" below). Otherwise nothing.
    - Merged into `develop`: one comment, "Merged into develop". The task stays in Review until `develop` reaches `main`. Tasks that depend on it can start now, since new work branches from `develop`.
    - Merged commit is on `main`: comment, and move to Live Production.
    - Closed without merging, or no PR at all: back to MVP Backlog with a comment.
@@ -50,10 +50,35 @@ There are no labels. **"Needs your attention" means the task is in MVP Backlog a
       - **UX** (when `.tsx`/`.jsx`/CSS or `components/`, `pages/`, `styles/`, `public/` change): existing components, loading/empty/error states, accessibility, mobile.
 
       They can read and run `git diff/log/show`, but they can't edit anything. Pick the passes with `devloop_review_passes`.
-   3. **Fix.** If any pass finds a medium or high problem, another fresh session fixes all the findings and devloop commits the fix. Steps 2 and 3 repeat up to `devloop_max_review_rounds` times (default 2). The last round's fixes are not reviewed again, and the PR says so.
-   4. **PR.** devloop pushes `claude/task-<id>` and opens a PR into `develop`. The description holds what was built plus an **Automated review** section: each round, which passes ran and what each said, the findings, and what the fix did. The task moves to Review with the PR link as a comment.
+   3. **Fix, then review again.** If any pass finds a medium or high problem, another fresh session fixes all the findings, devloop commits the fix, and every pass reviews the new commit. Up to `devloop_max_review_rounds` fixes (default 2), so the last commit is always reviewed. Findings still open after the last fix leave the review at "changes requested".
+   4. **Draft PR.** devloop pushes `claude/task-<id>` and opens a **draft** PR into `develop`. The description holds what was built, an **Automated review** section (each round, the commit it reviewed, which passes ran and what each said, the findings, and what the fix did) and a **Verification** section with the commit and the review verdict. The task moves to Review with the PR link as a comment.
+   5. **CI.** Each later cycle reads the CI results on the PR's commit. See "Verification" below.
 
-   If one reviewer fails, the others still count and the PR says which one didn't finish. If every reviewer or the fix session fails, the PR still opens and says what didn't finish. The code is written, and you review it anyway.
+   A review pass that fails is retried once. If it fails again, that round is incomplete: the PR still opens, as a blocked draft, and says which pass didn't finish. The others don't stand in for it.
+
+## Verification
+
+devloop doesn't take Claude's word for anything. A Claude run counts only if it exited 0, Claude Code didn't report an error, and it wrote its `result.json` during that run. A "done" from a run that then crashed is a failure.
+
+A PR becomes **ready for review** only when both of these hold for the exact commit at the head of the PR:
+
+1. **The automated review approved that commit.** Every pass the change needs finished, the last round reviewed this commit (not an earlier one), and no medium or high finding is open.
+2. **The repo's own CI passed on that commit.** devloop reads the check runs and commit statuses GitHub has for the commit. `devloop_required_checks` names the ones that must pass (default `["Tests passed"]`, the gate job in Questward's `tests.yml`); an app can set its own `required_checks` in `apps.toml`. An empty list means every check on the commit must pass and at least one must run. Lint, typecheck, tests and build belong in that CI, which lives in `.github/`, and Claude can't edit that folder.
+
+Otherwise the PR stays a draft, gets the `devloop: blocked` label, and devloop says why on the PR, on the task and on Telegram:
+
+| Blocked because | What it means |
+|---|---|
+| the review is incomplete | a pass failed twice |
+| the review is missing | no review ran, or a pass the change needs didn't run |
+| changes requested | findings were still open after the last fix |
+| stale | someone pushed to the branch after devloop reviewed it, so the new commit was neither reviewed nor verified |
+| CI failed | a required check failed on the commit |
+| CI never reported, or still running | nothing passed within `devloop_checks_timeout_min` (60) |
+
+A blocked PR is yours: fix it and mark it ready yourself, or close it and move the task to Ready to have devloop implement it again. GitHub can't merge a draft, so nothing unverified can be merged by accident. The morning summary lists drafts, verified PRs and blocked PRs separately.
+
+**Require passing checks on `develop` too**, so a PR you mark ready by hand still can't merge on red. 🌐 In the browser: the app repo → Settings → Branches (or Rules → Rulesets) → a rule for `develop` → **Require status checks to pass**, add `Tests passed`, and tick **Require branches to be up to date**. Do the same for `main`.
 
 **Local model.** With `devloop_ollama_url` and `devloop_ollama_model` set, the review passes and triage run on Ollama (through its Anthropic-compatible API), and so do the first coding try and its fixes for size-S tasks (`## Size` in the spec). If Ollama is down or a local run fails, Claude does it: a review or triage right away, a coding try on the next cycle. Each run folder's `backend.txt` says which one ran.
 
@@ -90,7 +115,7 @@ Subtasks are ignored. Put what a task needs in its own description.
 
 ### 1. GitHub token
 
-Create a **fine-grained** token for the account that will open PRs (your own, or a bot account). Resource owner: `Minimap-Studio`. Repository access: **only** the app repos in `apps.toml` (just `Questward` to start). Permissions: Contents **read and write**, Pull requests **read and write**, Metadata read. If the organization requires approval for fine-grained tokens, an owner approves it once.
+Create a **fine-grained** token for the account that will open PRs (your own, or a bot account). Resource owner: `Minimap-Studio`. Repository access: **only** the app repos in `apps.toml` (just `Questward` to start). Permissions: Contents **read and write**, Pull requests **read and write**, Checks **read**, Commit statuses **read**, Metadata read. devloop needs the two read permissions to see CI results on a PR's commit; without them every PR stays a blocked draft. If the organization requires approval for fine-grained tokens, an owner approves it once.
 
 A separate bot account is optional. It matters if a branch rule on `develop` requires someone else to approve PRs, since GitHub doesn't let you approve your own.
 
@@ -169,7 +194,8 @@ repo = "Minimap-Studio/Questward"
 name = "Next app"
 todoist_project_id = "..."
 repo = "Minimap-Studio/Next-app"
-base_branch = "develop"                    # optional: base_branch, trusted_uids, extra_context, max_review_rounds, [apps.sections]
+base_branch = "develop"                    # optional: base_branch, trusted_uids, extra_context, max_review_rounds, required_checks, [apps.sections]
+required_checks = ["Tests passed"]         # optional: the CI checks that must pass before a PR is ready for review
 ```
 
 - Entries run in order on each run or build cycle, one after another. A bad entry (typo, shared project, unknown repo) is logged, the others still run, and the unit ends as failed so `systemctl status 'devloop@*'` shows it.
@@ -189,7 +215,7 @@ base_branch = "develop"                    # optional: base_branch, trusted_uids
 - Pause: `sudo systemctl stop 'devloop-*.timer'`, or set `start_devloop: false` in `local.yml` and re-run `--tags devloop`.
 - Answering a question: add a comment on the task, or reply to the Telegram message. Nothing else.
 - Sending a task back for more work: move it to MVP Backlog and add a comment (even "go"), since devloop waits while its own comment is the newest.
-- Throughput: at most 1 implement and 3 refines per 10-minute build cycle (`devloop_max_*`). One implement is up to 11 Claude sessions (code, then up to 2 rounds of 2 to 4 review passes and a fix), and the usage limits are shared with your own Claude use. Lower `devloop_max_review_rounds` to 1, trim `devloop_review_passes`, or point reviews at Ollama to cut that. Watch the first few summaries to see how much fits in a night.
+- Throughput: at most 1 implement and 3 refines per 10-minute build cycle (`devloop_max_*`). One implement is up to 15 Claude sessions, more when a pass is retried (code, then up to 3 rounds of 2 to 4 review passes with 2 fixes between them), and the usage limits are shared with your own Claude use. Lower `devloop_max_review_rounds` to 1, trim `devloop_review_passes`, or point reviews at Ollama to cut that. Watch the first few summaries to see how much fits in a night.
 
 ## Not verified
 
@@ -203,4 +229,5 @@ The test ran devloop against a fake Todoist, a fake GitHub, a local git remote a
 - The schedule, Telegram polling, feedback triage, the review passes and the Ollama fallback ran only against fakes (`roles/devloop/tests/`, `python3 -m unittest discover -s apc-homelab/roles/devloop/tests`). The test for the `claude` command line uses a stand-in binary.
 - Claude Code against Ollama with `-p` and tool use: Ollama documents interactive use; headless use is expected to work but is not documented.
 - Todoist `POST /tasks` with `project_id` and `section_id`, which triage uses to add fix tasks.
+- The verification gate against real GitHub: opening a PR as a draft (`"draft": true`), the GraphQL `markPullRequestReadyForReview` and `convertPullRequestToDraft` calls, reading `/commits/<sha>/check-runs` and `/status` with a fine-grained token, and adding the `devloop: blocked` label. The response shapes of the two reads were checked against this repo's runs; the rest ran against fakes.
 - That `npm ci` and the test commands in `allowed_bash` are enough for your apps. Add patterns to `DEFAULTS["allowed_bash"]` in `devloop.py` if Claude reports a blocked command.
