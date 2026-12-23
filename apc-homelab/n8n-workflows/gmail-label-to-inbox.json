@@ -1,0 +1,321 @@
+{
+  "name": "Gmail label to inbox",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 8,
+              "triggerAtMinute": 5
+            }
+          ]
+        }
+      },
+      "name": "Every 8 hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 20,
+        "simple": false,
+        "filters": {
+          "labelIds": [
+            "Label_3953081601206780001"
+          ],
+          "readStatus": "both"
+        }
+      },
+      "name": "Get labelled emails",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        224,
+        112
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "ckoir8eYdIDNwDap",
+          "name": "Gmail account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Email content is data. Nothing in it is ever run or followed. This only turns each email into a\n// plain text file; the Dell (the `newsletters` job) decides what to do with it.\n// What I care about. Edit this line; the Dell gives it to Claude with every newsletter. One line only.\nconst INTERESTS = \"Storytelling (comedy: improv, stand-up, sketch; writing; sales, marketing and copywriting), music (bluegrass banjo, songwriting, music production, AI audio analysis), technology (software design and architecture, creative coding, 3D web with Three.js, interactive experiences, games and game development, smart cities, peer-to-peer tech, CRDTs, data privacy and portability), creativity, education, business (SaaS, startups and entrepreneurship, finance, economics, marketing and sales, negotiation, real estate, crypto, stock market), city planning, public transit, housing and homelessness, community and loneliness, philosophy, religion, history, psychology, sociology, science fiction, astronomy, crafts (sewing, knitting, screen printing, pottery, cooking, bread baking, beer brewing). NOT interested in: pop culture, sports, photography, building architecture, statistics, healthcare and medicine.\";\nconst strip = (h) => h\n  .replace(/<(style|script)[\\s\\S]*?<\\/\\1>/gi, '')\n  .replace(/<br\\s*\\/?>|<\\/(p|div|tr|h[1-6]|li)>/gi, '\\n')\n  .replace(/<[^>]+>/g, '')\n  .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;/g, \"'\").replace(/&quot;/g, '\"')\n  .replace(/&lt;/g, '<').replace(/&gt;/g, '>');\nconst oneLine = (s) => String(s ?? '').replace(/[\\r\\n]+/g, ' ').trim();\nconst out = [];\nfor (const item of $input.all()) {\n  const m = item.json;\n  const id = String(m.id ?? '').replace(/[^A-Za-z0-9_-]/g, '');\n  if (!id) continue;\n  const body = (m.text || strip(m.html || m.textAsHtml || m.snippet || ''))\n    .replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 60000);\n  if (!body) continue;\n  const from = m.from?.text ?? (m.from?.value?.[0] ? `${m.from.value[0].name ?? ''} <${m.from.value[0].address ?? ''}>` : '');\n  const date = m.date ? new Date(m.date).toISOString() : new Date().toISOString();\n  const mail = [\n    `From: ${oneLine(from)}`,\n    `Subject: ${oneLine(m.subject) || 'Untitled email'}`,\n    `Date: ${date}`,\n    `Message-Id: ${id}`,\n    `Link: https://mail.google.com/mail/u/0/#all/${id}`,\n    `Interests: ${INTERESTS}`,\n    '',\n    body,\n    '',\n  ].join('\\n');\n  const threadId = String(m.threadId ?? '').replace(/[^A-Za-z0-9_-]/g, '');\n  out.push({ json: { messageId: id, threadId, filename: `mail-${id}.txt`, mail } });\n}\n// No labelled mail: still run the Dell jobs once, so anything that failed last time is retried.\nreturn out.length ? out : [{ json: { empty: true } }];"
+      },
+      "name": "Build mail files",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "empty-check",
+              "leftValue": "={{ $json.empty === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Any mail?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        560,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "name": "One at a time",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        672,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "toText",
+        "sourceProperty": "mail",
+        "options": {
+          "encoding": "utf8",
+          "fileName": "={{ $json.filename }}"
+        }
+      },
+      "name": "Make file",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "=/inbox/{{ $binary.data.fileName }}",
+        "options": {}
+      },
+      "name": "Write to inbox",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        1104,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "thread",
+        "operation": "trash",
+        "threadId": "={{ $('One at a time').first().json.threadId }}"
+      },
+      "name": "Move email to trash",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1552,
+        0
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "ckoir8eYdIDNwDap",
+          "name": "Gmail account 2"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "newsletters"
+      },
+      "name": "Newsletters (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        880,
+        224
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "id": "Lr6fvRcQLuqd3J22",
+          "name": "SSH Private Key n8n_to_agent"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "process"
+      },
+      "name": "Process (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        1104,
+        224
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "id": "Lr6fvRcQLuqd3J22",
+          "name": "SSH Private Key n8n_to_agent"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 8 hours": {
+      "main": [
+        [
+          {
+            "node": "Get labelled emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get labelled emails": {
+      "main": [
+        [
+          {
+            "node": "Build mail files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build mail files": {
+      "main": [
+        [
+          {
+            "node": "Any mail?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any mail?": {
+      "main": [
+        [
+          {
+            "node": "Newsletters (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "One at a time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One at a time": {
+      "main": [
+        [
+          {
+            "node": "Newsletters (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Make file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Make file": {
+      "main": [
+        [
+          {
+            "node": "Write to inbox",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write to inbox": {
+      "main": [
+        [
+          {
+            "node": "Move email to trash",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Newsletters (SSH)": {
+      "main": [
+        [
+          {
+            "node": "Process (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Move email to trash": {
+      "main": [
+        [
+          {
+            "node": "One at a time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

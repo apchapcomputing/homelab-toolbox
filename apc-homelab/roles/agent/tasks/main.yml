@@ -40,13 +40,65 @@
     group: root
     mode: "0644"
 
-- name: Forced-command script that n8n's SSH key may run
+# The key is locked to this one dispatcher. It runs a job only if a root-owned script of that
+# name exists in brain_run_dir, so the list below is the whole menu n8n can order from.
+- name: Forced-command dispatcher that n8n's SSH key may run
   ansible.builtin.template:
     src: brain-run.sh.j2
     dest: /usr/local/bin/brain-run
     owner: root
     group: root
     mode: "0755"
+
+# Under /usr/local/bin so SELinux labels the scripts like the dispatcher (bin_t).
+- name: Folders for brain-run jobs and their helper code
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ brain_run_dir }}"
+    - "{{ brain_run_dir }}/lib"
+
+- name: brain-run jobs
+  ansible.builtin.template:
+    src: "brain-run-jobs/{{ item }}.sh.j2"
+    dest: "{{ brain_run_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ brain_run_jobs }}"
+
+- name: Helper code for the vault review, newsletters, explain and raindrop jobs
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ brain_run_dir }}/lib/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - vault_review.py
+    - newsletters.py
+    - explain.py
+    - raindrop.py
+    - sitecleanup.py
+
+- name: Look for jobs that are installed but no longer listed
+  ansible.builtin.find:
+    paths: "{{ brain_run_dir }}"
+    file_type: file
+  register: brain_run_installed
+
+- name: Remove jobs that are no longer listed
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ brain_run_installed.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when: (item.path | basename) not in brain_run_jobs
 
 # Lets the agent read logs and status without a general sudo. Fixed read-only commands only.
 - name: Read-only diagnostics script for the agent

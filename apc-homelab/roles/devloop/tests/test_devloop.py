@@ -4,6 +4,7 @@ and Claude are fakes.
 Run: python3 -m unittest discover -s apc-homelab/roles/devloop/tests
 """
 
+import threading
 import datetime as dt
 import importlib.util
 import sys
@@ -261,6 +262,8 @@ class FakeGH:
         self.pr_comments, self.labels, self.ci = [], set(), {}
         self.head_override = None       # simulates a push to the PR after devloop pushed
         self.git = None
+        self.previews = {}              # sha -> {"state": ready|failed|waiting, "url", "log_url"}
+        self.prod = {"state": "waiting"}   # what the production deployment of a merged commit looks like
 
     def default_branch(self, repo):
         return "main"
@@ -296,6 +299,12 @@ class FakeGH:
 
     def preview_url(self, repo, ref):
         return "https://develop.preview"
+
+    def preview(self, repo, sha, production_env):
+        return {"url": "", "log_url": "", **self.previews.get(sha, {"state": "waiting"})}
+
+    def production(self, repo, sha, production_env):
+        return {"sha": "", "url": "", "log_url": "", **self.prod}
 
 
 class FakeGit:
@@ -465,7 +474,7 @@ class Implement(Base):
         self.assertIn("(qe, prodsec, ux)", body)
         self.assertIn("(ux) app/page.tsx: no empty state", body)
         self.assertEqual(self.gh.opened[0]["base"]["ref"], "develop")
-        self.assertIn(("push", "claude/task-T3"), self.git.ran)
+        self.assertIn(("push", dl.branch_name("task T3", "T3")), self.git.ran)
 
     def implement_with(self, review):
         self.td.task("G1", "ready")
@@ -474,7 +483,7 @@ class Implement(Base):
         self.replies["review"] = review
         self.loop.load()
         self.loop.implement()
-        return self.gh.prs.get("claude/task-G1")
+        return self.gh.prs.get(dl.branch_name("task G1", "G1"))
 
     def test_failed_prodsec_review_keeps_the_pr_a_draft_and_blocked(self):
         def review(prompt, local):
@@ -666,7 +675,38 @@ class Local(Base):
         self.assertEqual(self.td.section_of("T6"), "review")
 
 
+class BranchNames(unittest.TestCase):
+    def test_named_for_the_task(self):
+        self.assertEqual(dl.branch_name("B003 · Build the quest and stage editor", "x1"),
+                         "feat/B003-quest-and-stage-editor")
+        self.assertEqual(dl.branch_name("B005 · Enforce one primary and one secondary project", "x1"),
+                         "feat/B005-one-primary-and-one-secondary-project")
+
+    def test_without_a_code_the_task_id_keeps_it_unique(self):
+        self.assertEqual(dl.branch_name("Add login", "Z9"), "feat/add-login-Z9")
+        self.assertEqual(dl.branch_name("fix: logo is too big", "Z9"), "fix/logo-is-too-big-Z9")
+
+    def test_slug_is_short_and_safe(self):
+        name = dl.branch_name("B010 · " + "Quest " * 30 + "of the ../ weird $chars", "x1")
+        self.assertLessEqual(len(name), 60)
+        self.assertRegex(name, r"^feat/B010-[a-z0-9-]+$")
+        self.assertFalse(name.endswith("-"))
+
+    def test_a_pinned_branch_survives_a_renamed_task(self):
+        s = dl.Story("T1", "ready", "New title", "", "1", "o/r", "main", "develop", pinned_branch="feat/old-name-T1")
+        self.assertEqual(s.branch, "feat/old-name-T1")
+
+
 class SyncAndTriage(Base):
+    def test_a_pr_opened_on_the_old_branch_name_is_still_found(self):
+        self.td.task("T8", "review", title="B008 · Build the map")
+        self.gh.prs["claude/task-T8"] = {"number": 4, "state": "closed", "merged_at": "x",
+                                         "base": {"ref": "develop"}, "merge_commit_sha": "abc"}
+        self.loop.load()
+        self.loop.sync_reviews()
+        self.assertEqual(self.state.branches().get("T8"), "claude/task-T8")
+        self.assertTrue(self.state.is_merged("todoist:T8"))
+
     def test_merged_then_released(self):
         self.td.task("T7", "review")
         self.gh.prs["claude/task-T7"] = {"number": 3, "state": "closed", "merged_at": "x",
@@ -676,6 +716,7 @@ class SyncAndTriage(Base):
         self.assertTrue(self.state.is_merged("todoist:T7"))
         self.assertEqual(self.td.section_of("T7"), "review")
         self.gh.prs["claude/task-T7"]["merge_commit_sha"] = "released"
+        self.gh.prod = {"state": "deployed", "sha": "d" * 40, "url": "https://prod"}
         self.loop.load()
         self.loop.sync_reviews()
         self.assertEqual(self.td.section_of("T7"), "live")
@@ -695,6 +736,381 @@ class SyncAndTriage(Base):
         self.assertEqual(self.td.added, [("fix: shrink logo", SECTIONS["ready"])])
         self.assertEqual([q["text"] for q in self.state.get("feedback", [])], ["not mine"])
         self.assertEqual(self.loop.in_section("ready")[0].title, "fix: shrink logo")
+
+
+class Alerts(Base):
+    """Telegram is for things you can act on: test a preview, fix a stuck build, know what is live."""
+
+    def verified_pr(self):
+        self.td.task("G1", "ready", title="Add login")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "body"}
+        self.replies["review"] = {"outcome": "approve", "summary": "fine", "findings": []}
+        self.loop.load()
+        self.loop.implement()
+        self.gh.ci = {"test": "success"}
+        self.tg.sent.clear()
+        return self.gh.prs[dl.branch_name("Add login", "G1")]
+
+    def poll(self):
+        self.loop.load()
+        self.loop.sync_reviews()
+
+    # ---- preview ready to test
+    def test_verified_pr_is_announced_only_when_its_preview_is_ready(self):
+        pr = self.verified_pr()
+        self.poll()                                   # CI passed: the PR is ready for review...
+        self.assertFalse(pr["draft"])
+        self.assertEqual(self.tg.sent, [])            # ...but there is nothing to test yet
+        self.poll()
+        self.assertEqual(self.tg.sent, [])
+        self.gh.previews[pr["head"]["sha"]] = {"state": "ready", "url": "https://q-git-g1.vercel.app"}
+        self.poll()
+        self.assertEqual(len(self.tg.sent), 1)
+        self.assertIn("Ready to test: Add login", self.tg.sent[0])
+        self.assertIn("https://q-git-g1.vercel.app", self.tg.sent[0])
+        self.assertIn(pr["html_url"], self.tg.sent[0])
+        self.poll()
+        self.assertEqual(len(self.tg.sent), 1)        # once
+
+    def test_preview_of_another_commit_does_not_count(self):
+        pr = self.verified_pr()
+        self.gh.previews["f" * 40] = {"state": "ready", "url": "https://old"}
+        self.poll()
+        self.poll()
+        self.assertEqual(self.tg.sent, [])
+        self.assertIn(pr["head"]["sha"], [w["sha"] for w in self.state.get("previews", {}).values()])
+
+    def test_a_push_after_verification_cancels_the_announcement(self):
+        pr = self.verified_pr()
+        self.poll()
+        pr["head"]["sha"] = "e" * 40
+        self.gh.previews["e" * 40] = {"state": "ready", "url": "https://yours"}
+        self.poll()
+        self.assertEqual(self.tg.sent, [])
+        self.assertEqual(self.state.get("previews", {}), {})
+
+    def test_failed_preview_needs_you(self):
+        pr = self.verified_pr()
+        self.poll()
+        self.gh.previews[pr["head"]["sha"]] = {"state": "failed", "log_url": "https://vercel/log"}
+        self.poll()
+        self.assertIn("Needs you", self.tg.sent[0])
+        self.assertIn("https://vercel/log", self.tg.sent[0])
+        self.poll()
+        self.assertEqual(len(self.tg.sent), 1)
+
+    def test_no_preview_after_the_timeout_says_so(self):
+        self.verified_pr()
+        self.poll()
+        w = self.state.get("previews", {})
+        w["todoist:G1"]["since"] -= 31 * 60
+        self.state.put("previews", w)
+        self.poll()
+        self.assertIn("no preview appeared", self.tg.sent[0])
+
+    def test_a_lost_telegram_message_is_sent_on_the_next_poll(self):
+        pr = self.verified_pr()
+        self.poll()
+        self.gh.previews[pr["head"]["sha"]] = {"state": "ready", "url": "https://p"}
+        self.tg.send = lambda text, html=False: []    # Telegram is down
+        self.poll()
+        self.assertNotEqual(self.state.get("previews", {}), {})
+        del self.tg.send                              # back up
+        self.poll()
+        self.assertEqual(len(self.tg.sent), 1)
+
+    # ---- production deployment confirmed for the commit
+    def merged_to_main(self, tid="T7", title="Add login", sha="m" * 40):
+        self.td.task(tid, "review", title=title)
+        self.gh.prs[f"claude/task-{tid}"] = {"number": 3, "state": "closed", "merged_at": "x",
+                                             "base": {"ref": "develop"}, "merge_commit_sha": sha}
+        self.loop.load()
+        self.loop.sync_reviews()                      # merged into develop
+        self.gh.is_ancestor = lambda repo, branch, s: True      # develop reached main
+        self.tg.sent.clear()
+
+    def test_merge_to_main_alone_is_not_live(self):
+        self.merged_to_main()
+        self.poll()                                   # on main, no deployment yet
+        self.assertEqual(self.td.section_of("T7"), "review")
+        self.assertEqual(self.tg.sent, [])
+        self.assertEqual(sum("production deployment" in c["content"] for c in self.td.comments("T7")), 1)
+        self.poll()
+        self.assertEqual(sum("production deployment" in c["content"] for c in self.td.comments("T7")), 1)
+
+    def test_live_is_announced_for_the_exact_deployed_commit(self):
+        self.merged_to_main("T7", "Add login")
+        self.merged_to_main("T8", "Fix logo", sha="n" * 40)
+        self.gh.prod = {"state": "deployed", "sha": "a1b2c3d4e5f6" + "0" * 28, "url": "https://app.example"}
+        self.poll()
+        self.assertEqual(self.td.section_of("T7"), "live")
+        self.assertEqual(self.td.section_of("T8"), "live")
+        self.assertEqual(len(self.tg.sent), 1)        # one message for the commit, not one per task
+        self.assertIn("a1b2c3d4e5f6", self.tg.sent[0])
+        self.assertIn("- Add login", self.tg.sent[0])
+        self.assertIn("- Fix logo", self.tg.sent[0])
+        self.assertIn("a1b2c3d4e5f6", self.td.comments("T7")[-1]["content"])
+        self.poll()
+        self.assertEqual(len(self.tg.sent), 1)
+
+    def test_failed_production_deploy_needs_you_once(self):
+        self.merged_to_main()
+        self.gh.prod = {"state": "failed", "sha": "c" * 40, "log_url": "https://vercel/prod-log"}
+        self.poll()
+        self.poll()
+        self.assertEqual(self.td.section_of("T7"), "review")
+        self.assertEqual(len(self.tg.sent), 1)
+        self.assertIn("Needs you", self.tg.sent[0])
+        self.assertIn("cccccccccccc", self.tg.sent[0])
+        self.assertIn("https://vercel/prod-log", self.tg.sent[0])
+        self.gh.prod = {"state": "deployed", "sha": "d" * 40, "url": ""}      # fixed and redeployed
+        self.poll()
+        self.assertEqual(self.td.section_of("T7"), "live")
+
+    def test_no_deployment_after_the_timeout_says_so_once(self):
+        self.merged_to_main()
+        self.poll()
+        waiting = self.state.get("deploying", {})
+        waiting["todoist:T7"] -= 31 * 60
+        self.state.put("deploying", waiting)
+        self.poll()
+        self.poll()
+        self.assertEqual(len(self.tg.sent), 1)
+        self.assertIn("not confirmed live", self.tg.sent[0])
+        self.assertEqual(self.td.section_of("T7"), "review")
+
+    def test_apps_without_deployments_go_live_on_merge(self):
+        self.cfg.raw["require_production_deploy"] = False
+        self.merged_to_main()
+        self.poll()
+        self.assertEqual(self.td.section_of("T7"), "live")
+        self.assertEqual(self.tg.sent, [])            # nothing proves it is deployed, so nothing is claimed
+
+    def test_github_error_leaves_the_task_for_the_next_poll(self):
+        self.merged_to_main()
+
+        def boom(*a):
+            raise dl.ApiError(502, "bad gateway")
+        self.gh.production = boom
+        self.poll()
+        self.assertEqual(self.td.section_of("T7"), "review")
+        self.assertEqual(self.tg.sent, [])
+
+    # ---- the inbox timer is what polls
+    def test_inbox_polls_github_and_telegram(self):
+        pr = self.verified_pr()
+        self.gh.previews[pr["head"]["sha"]] = {"state": "ready", "url": "https://p"}
+        r = RunnerTests.runner(self)
+        r.run_inbox()
+        r.run_inbox()
+        self.assertEqual(len(self.tg.sent), 1)
+
+
+class PreviewQA(Alerts):
+    QA = {"supabase_url": "https://testtesttesttesttest.supabase.co", "anon_key": "a", "email": "q@x",
+          "preview_host_suffix": "-team.vercel.app", "production_supabase_ref": "prodprodprodprodprod"}
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.raw["qa"] = self.QA
+        self.broken: list[dict] = []
+        for name, value in (("qa_browser_state", lambda *a: {"cookies": []}),
+                            ("qa_smoke", lambda *a: (["/dashboard"], self.broken)),
+                            ("read_secret", lambda *a, **k: "s")):
+            self.addCleanup(setattr, dl, name, getattr(dl, name))
+            setattr(dl, name, value)
+
+    def ready(self):
+        pr = self.verified_pr()
+        self.poll()                                   # CI passed: queued for QA
+        self.gh.previews[pr["head"]["sha"]] = {"state": "ready", "url": "https://a-team.vercel.app"}
+        return pr
+
+    def test_pass_is_reported_once(self):
+        pr = self.ready()
+        self.replies["qa"] = {"outcome": "pass", "summary": "all good", "findings": []}
+        self.loop.qa()
+        self.loop.qa()
+        self.assertEqual(self.modes().count("qa"), 1)
+        self.assertFalse(pr["draft"])
+        self.assertTrue(any("Preview QA passed" in c for c in self.gh.pr_comments))
+
+    def test_failure_gets_one_fix_then_blocks_without_publishing_details(self):
+        pr = self.ready()
+        self.replies["qa"] = {"outcome": "fail", "summary": "broken",
+                              "findings": [{"severity": "high", "issue": "SECRET-DETAIL"}]}
+
+        def fix(prompt, local):
+            self.git.porcelain = " M src/a.ts\n"
+            return {"outcome": "done", "commit_message": "fix: qa"}
+        self.replies["fix"] = fix
+        push = self.git.push
+
+        def pushed(clone, branch):                    # GitHub moves the PR head with the push
+            push(clone, branch)
+            pr["head"]["sha"] = self.git.sha
+        self.git.push = pushed
+        self.loop.qa()
+        self.assertIn("fix", self.modes())
+        self.assertTrue(pr["draft"])                  # back to draft until CI passes again
+        self.assertNotIn("devloop: blocked", self.gh.labels)
+        self.poll()
+        self.gh.previews[self.git.sha] = {"state": "ready", "url": "https://a-team.vercel.app"}
+        self.loop.load()
+        self.loop.qa()
+        self.assertEqual(self.modes().count("qa"), 2)
+        self.assertEqual(self.modes().count("fix"), 1)
+        self.assertTrue(pr["draft"])
+        self.assertIn("devloop: blocked", self.gh.labels)
+        self.assertFalse(any("SECRET-DETAIL" in c for c in self.gh.pr_comments))
+
+
+    def test_a_server_error_fails_without_a_qa_session(self):
+        self.ready()
+        self.broken = [{"severity": "high", "file": "/dashboard", "issue": "GET /dashboard answered 500"}]
+        self.replies["fix"] = {"outcome": "needs_human", "questions": []}
+        self.loop.qa()
+        self.assertNotIn("qa", self.modes())
+        self.assertIn("fix", self.modes())
+        self.assertIn("devloop: blocked", self.gh.labels)
+
+    def test_shared_database_with_new_migrations_is_reported_not_fixed(self):
+        self.cfg.raw["qa"] = {**self.QA, "allow_production_db": True}
+        self.ready()
+        self.broken = [{"severity": "high", "file": "/dashboard", "issue": "GET /dashboard answered 500"}]
+        self.loop.adds_migrations = lambda s, pr: True
+        self.loop.qa()
+        self.assertNotIn("fix", self.modes())
+        self.assertNotIn("devloop: blocked", self.gh.labels)
+        self.assertTrue(any("migrations" in m for m in map(str, self.tg.sent)))
+
+
+class RunLock(unittest.TestCase):
+    def test_a_timed_run_waits_and_the_inbox_does_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            held, mine = open(f"{d}/lock", "w"), open(f"{d}/lock", "w")
+            self.addCleanup(held.close)
+            self.addCleanup(mine.close)
+            self.assertTrue(dl.take_lock(held, 0))
+            self.assertFalse(dl.take_lock(mine, 0))
+            release = threading.Timer(0.2, held.close)
+            release.start()
+            self.assertTrue(dl.take_lock(mine, 10))
+            release.join()
+
+
+class QALogin(unittest.TestCase):
+    def setUp(self):
+        self.sent = []
+        self.built_for = "testtesttesttesttest"
+        self.addCleanup(setattr, dl, "fetch", dl.fetch)
+
+        def fake(url, headers, data=None):
+            self.sent.append(url)
+            if "token" in url:
+                return 200, '{"access_token":"%s"}' % ("x" * 3000), []
+            return 200, f'"https://{self.built_for}.supabase.co"', []
+        dl.fetch = fake
+
+    def state(self, url="https://a-team.vercel.app", **over):
+        return dl.qa_browser_state({**PreviewQA.QA, **over}, url, "bypass", "pw")
+
+    def test_session_is_chunked_into_cookies(self):
+        names = [c["name"] for c in self.state()["cookies"]]
+        self.assertEqual(names, ["sb-testtesttesttesttest-auth-token.0", "sb-testtesttesttesttest-auth-token.1"])
+
+    def test_refuses_a_preview_on_the_production_database(self):
+        self.built_for = "prodprodprodprodprod"
+        with self.assertRaisesRegex(RuntimeError, "not testing it"):
+            self.state()
+        self.assertFalse([u for u in self.sent if "token" in u])
+
+    def test_production_database_needs_an_explicit_opt_in(self):
+        self.built_for = "prodprodprodprodprod"
+        url = "https://prodprodprodprodprod.supabase.co"
+        with self.assertRaisesRegex(RuntimeError, "allow_production_db"):
+            self.state(supabase_url=url)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.state(supabase_url=url, allow_production_db=True)["cookies"])
+
+    def test_sends_no_secret_to_another_host(self):
+        with self.assertRaisesRegex(RuntimeError, "not one of"):
+            self.state(url="https://evil.vercel.app")
+        self.assertEqual(self.sent, [])
+
+
+class DeploymentReading(unittest.TestCase):
+    """GitHub.preview and GitHub.production against canned API answers."""
+
+    def gh(self, deps, statuses, ancestors=()):
+        gh = dl.GitHub.__new__(dl.GitHub)
+
+        def rest(method, path, body=None):
+            if "/statuses" in path:
+                return statuses[int(path.split("/deployments/")[1].split("/")[0])]
+            if "/status?" in path:
+                return {"statuses": []}
+            return deps
+        gh.rest = rest
+        gh.is_ancestor = lambda repo, branch, sha: (branch, sha) in ancestors
+        return gh
+
+    def st(self, *states, url="https://x.example"):
+        return [{"state": s, "environment_url": url if s == "success" else "", "log_url": "https://log"} for s in states]
+
+    def test_preview_ready_failed_waiting(self):
+        sha = "a" * 40
+        d = [{"id": 1, "sha": sha, "environment": "Preview"}, {"id": 2, "sha": "b" * 40, "environment": "Preview"}]
+        self.assertEqual(self.gh(d, {1: self.st("success", "pending"), 2: []}).preview("o/r", sha, "Production")["url"],
+                         "https://x.example")
+        self.assertEqual(self.gh(d, {1: self.st("failure"), 2: []}).preview("o/r", sha, "Production")["state"], "failed")
+        self.assertEqual(self.gh(d, {1: self.st("in_progress"), 2: []}).preview("o/r", sha, "Production")["state"], "waiting")
+        self.assertEqual(self.gh([], {}).preview("o/r", sha, "Production")["state"], "waiting")
+        prod = [{"id": 1, "sha": sha, "environment": "Production"}]
+        self.assertEqual(self.gh(prod, {1: self.st("success")}).preview("o/r", sha, "Production")["state"], "waiting")
+
+    def test_vercel_status_and_bot_comment_stand_in_for_deployments(self):
+        sha, url = "a" * 40, "https://app-git-x-team.vercel.app"
+        state, author = ["success"], [{"login": "vercel[bot]", "type": "Bot"}]
+
+        def rest(method, path, body=None):
+            if "/deployments" in path:
+                return []
+            if "/status?" in path:
+                return {"statuses": [{"context": "Vercel", "state": state[0]}]}
+            if path.endswith("/pulls"):
+                return [{"number": 3, "state": "open", "head": {"sha": sha}}]
+            return [{"user": author[0], "body": f"[Preview]({url})"}]
+        gh = dl.GitHub.__new__(dl.GitHub)
+        gh.rest = rest
+        self.assertEqual(gh.preview("o/r", sha, "Production")["url"], url)
+        author[0] = {"login": "stranger", "type": "User"}       # anyone can comment on a public repo
+        self.assertEqual(gh.preview("o/r", sha, "Production")["state"], "waiting")
+        state[0] = "pending"
+        self.assertEqual(gh.preview("o/r", sha, "Production")["state"], "waiting")
+
+    def test_production_needs_a_successful_deploy_of_a_commit_that_contains_the_change(self):
+        m = "m" * 40
+        newer, older = "n" * 40, "o" * 40            # newest first, as GitHub returns them
+        deps = [{"id": 1, "sha": newer}, {"id": 2, "sha": older}]
+        contains = {(newer, m)}
+        gh = self.gh(deps, {1: self.st("success"), 2: self.st("success")}, contains)
+        got = gh.production("o/r", m, "Production")
+        self.assertEqual((got["state"], got["sha"]), ("deployed", newer))    # the older one predates the change
+        self.assertEqual(self.gh(deps, {1: self.st("pending"), 2: self.st("success")}, contains)
+                         .production("o/r", m, "Production")["state"], "waiting")
+        self.assertEqual(self.gh(deps, {1: self.st("failure"), 2: self.st("success")}, contains)
+                         .production("o/r", m, "Production")["state"], "failed")
+        self.assertEqual(self.gh([{"id": 2, "sha": older}], {2: self.st("success")}, contains)
+                         .production("o/r", m, "Production")["state"], "waiting")
+
+    def test_a_redeploy_after_a_failure_counts_and_superseded_still_counts(self):
+        m = "m" * 40
+        deps = [{"id": 1, "sha": "n" * 40}, {"id": 2, "sha": m}]
+        gh = self.gh(deps, {1: self.st("success"), 2: self.st("failure")}, {("n" * 40, m)})
+        self.assertEqual(gh.production("o/r", m, "Production")["sha"], "n" * 40)
+        gh = self.gh([{"id": 2, "sha": m}], {2: self.st("inactive", "success")})   # newer deploy made it inactive
+        self.assertEqual(gh.production("o/r", m, "Production")["state"], "deployed")
 
 
 class RunnerTests(Base):

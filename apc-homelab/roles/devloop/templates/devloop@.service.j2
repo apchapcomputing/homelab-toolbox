@@ -18,6 +18,9 @@ LoadCredential=todoist-token:/etc/devloop/todoist-token
 {% if devloop_telegram_token.stat.exists | default(false) %}
 LoadCredential=telegram-token:/etc/devloop/telegram-token
 {% endif %}
+{% for f in (devloop_qa_secrets.results | default([])) if f.stat.exists %}
+LoadCredential={{ f.item }}:/etc/devloop/{{ f.item }}
+{% endfor %}
 # The service can run as the agent, which can reach the vaults (obsidian group) and holds the
 # SSH keys and the gh login. devloop needs none of them (git uses the token), and the npm scripts
 # of an app run here, so hide them. A leading "-" skips a path that does not exist.
