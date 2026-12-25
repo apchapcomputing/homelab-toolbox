@@ -1067,6 +1067,148 @@ class DeploymentReading(unittest.TestCase):
         gh = self.gh([{"id": 2, "sha": m}], {2: self.st("inactive", "success")})   # newer deploy made it inactive
         self.assertEqual(gh.production("o/r", m, "Production")["state"], "deployed")
 
+class Recovery(Base):
+    """A run that died leaves its task In Progress; the next run recovers it."""
+
+    def stuck(self, tid="R1", with_pr=False, rounds=True, sha=None):
+        import hashlib
+        self.td.task(tid, "working")
+        body = self.td.tasks_[-1]["description"]
+        head = sha or "a" * 40
+        approved = [{"round": 1, "sha": head, "passes": ["qe"], "findings": [], "notes": {}, "errors": {},
+                     "outcome": "approve"}]
+        self.state.set_attempt(f"todoist:{tid}", {"spec": hashlib.sha256(body.encode()).hexdigest(),
+                                                   "stage": "review", "result": {"outcome": "done"},
+                                                   "rounds": approved if rounds else [], "sha": head})
+        if with_pr:
+            self.gh.prs[dl.branch_name(f"task {tid}", tid)] = {"number": 9, "state": "open", "draft": True, "node_id": "n",
+                                                 "html_url": "https://gh/pr/9", "base": {"ref": "develop"},
+                                                 "head": {"sha": head}}
+
+    def recover(self):
+        self.loop.load()
+        self.loop.sync_reviews()
+
+    def test_an_existing_pr_with_a_recorded_approval_is_adopted_and_still_needs_ci(self):
+        self.stuck(with_pr=True)
+        self.recover()
+        self.assertEqual(self.td.section_of("R1"), "review")
+        self.assertEqual(self.state.get("verify", {})["todoist:R1"]["sha"], "a" * 40)
+        self.assertTrue(self.gh.prs[dl.branch_name("task R1", "R1")]["draft"])
+        self.assertIsNone(self.state.attempt("todoist:R1"))
+        self.gh.ci = {"Tests passed": "success"}
+        self.recover()
+        self.assertFalse(self.gh.prs[dl.branch_name("task R1", "R1")]["draft"])
+
+    def test_an_existing_pr_with_no_review_record_is_blocked_not_trusted(self):
+        self.stuck(with_pr=True, rounds=False)
+        self.recover()
+        self.assertEqual(self.td.section_of("R1"), "review")
+        self.assertTrue(self.gh.prs[dl.branch_name("task R1", "R1")]["draft"])
+        self.assertIn("devloop: blocked", self.gh.labels)
+        self.assertEqual(self.state.get("verify", {}), {})
+        self.assertIn("no record of reviewing", self.gh.pr_comments[-1])
+
+    def test_a_pr_pushed_to_after_the_review_is_blocked(self):
+        self.stuck(with_pr=True)
+        self.gh.prs[dl.branch_name("task R1", "R1")]["head"]["sha"] = "b" * 40
+        self.recover()
+        self.assertIn("stale", self.gh.pr_comments[-1])
+        self.assertEqual(self.state.get("verify", {}), {})
+
+    def test_no_pr_but_work_on_the_branch_resumes_at_the_review(self):
+        self.stuck()
+        self.recover()
+        self.assertEqual(self.td.section_of("R1"), "ready")
+        saved = self.state.resume("todoist:R1")
+        self.assertEqual(saved["stage"], "review")
+        self.assertEqual(len(saved["rounds"]), 1)
+        self.assertIn("continues from the work kept", self.td.comments("R1")[-1]["content"])
+
+    def test_the_recovered_task_carries_on_without_coding_again(self):
+        self.stuck()
+        self.replies["review"] = {"outcome": "approve", "summary": "ok", "findings": []}
+        self.recover()
+        self.loop.implement()
+        self.assertEqual(self.modes().count("implement"), 0)
+        self.assertEqual(self.td.section_of("R1"), "review")
+        self.assertEqual(len(self.gh.opened), 1)
+
+    def test_no_pr_and_no_record_goes_back_to_ready_with_a_reason(self):
+        self.td.task("R2", "working")
+        self.recover()
+        self.assertEqual(self.td.section_of("R2"), "ready")
+        self.assertIsNone(self.state.resume("todoist:R2"))
+        self.assertIn("starts again", self.td.comments("R2")[-1]["content"])
+
+    def test_an_edited_spec_discards_the_old_attempt(self):
+        self.stuck()
+        self.td.set_description("R1", "## Size\nL\nnew")
+        self.recover()
+        self.assertIsNone(self.state.resume("todoist:R1"))
+        self.assertIn("starts again", self.td.comments("R1")[-1]["content"])
+
+    def test_a_merged_pr_goes_to_review_for_the_normal_sync(self):
+        self.stuck(with_pr=True)
+        pr = self.gh.prs[dl.branch_name("task R1", "R1")]
+        pr.update(state="closed", merged_at="x", merge_commit_sha="abc")
+        self.recover()
+        self.assertTrue(self.state.is_merged("todoist:R1"))
+        self.assertEqual(self.td.section_of("R1"), "review")
+
+    def test_a_crash_while_opening_the_pr_leaves_a_recoverable_attempt(self):
+        self.td.task("R3", "ready")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "b"}
+        self.replies["review"] = {"outcome": "approve", "summary": "ok", "findings": []}
+        self.gh.open_pr = lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())   # a kill, not an error
+        self.loop.load()
+        with self.assertRaises(KeyboardInterrupt):
+            self.loop.implement()
+        att = self.state.attempt("todoist:R3")
+        self.assertEqual(att["stage"], "review")
+        self.assertEqual(att["rounds"][0]["outcome"], "approve")
+        self.assertEqual(att["sha"], self.git.sha)
+
+    def test_a_finished_implement_leaves_no_attempt(self):
+        self.td.task("R4", "ready")
+        self.replies["implement"] = {"outcome": "done", "commit_message": "feat: x", "pr_body": "b"}
+        self.replies["review"] = {"outcome": "approve", "summary": "ok", "findings": []}
+        self.loop.load()
+        self.loop.implement()
+        self.assertIsNone(self.state.attempt("todoist:R4"))
+        self.assertEqual(self.td.section_of("R4"), "review")
+
+    def test_comment_once_does_not_repeat_itself(self):
+        self.loop.comment_once("X", "same words")
+        self.loop.comment_once("X", "same words")
+        self.loop.comment_once("X", "other words")
+        self.assertEqual(len(self.td.comments("X")), 2)
+
+    def test_an_interrupted_triage_finishes_without_asking_claude_again(self):
+        self.state.put("feedback", [{"at": "1", "app": "Questward", "text": "logo too big"}])
+        self.replies["triage"] = {"outcome": "done", "summary": "2 fixes", "tasks": [
+            {"title": "fix: a", "body": "## Size\nS", "ready": True},
+            {"title": "fix: b", "body": "## Size\nS", "ready": False}]}
+        real = self.td.add_task
+
+        def dies_on_second(*a):
+            if len(self.td.added) == 1:
+                raise OSError("killed")
+            return real(*a)
+        self.td.add_task = dies_on_second
+        self.loop.load()
+        self.loop.triage()
+        self.assertEqual([t for t, _ in self.td.added], ["fix: a"])
+        self.assertEqual(len(self.state.get("feedback", [])), 1)          # still queued
+        self.td.add_task = real
+        self.calls.clear()
+        self.loop.stop = False
+        self.loop.triage()
+        self.assertEqual(self.calls, [])                              # no second Claude run
+        self.assertEqual([t for t, _ in self.td.added], ["fix: a", "fix: b"])
+        self.assertEqual(self.state.get("feedback", []), [])
+        self.assertEqual(self.state.get("triage_plan", {}), {})
+
 
 class RunnerTests(Base):
     def runner(self, labels=("Questward",)):

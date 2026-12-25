@@ -34,6 +34,12 @@ There are no labels. **"Needs your attention" means the task is in MVP Backlog a
 
 ## What it does each run (or build cycle)
 
+0. **Recover.** Runs never overlap, so a task still in In Progress when a run starts was left there by one that died (a crash, `systemctl stop` at 7 AM, a reboot). devloop writes what each implement has reached (coding, reviewing, PR opened, with the commit and review rounds) to `state.json` as it goes, and uses it to decide:
+   - **A PR exists** and the recorded review approved its exact commit: adopted into Review, still waiting for CI like any other PR.
+   - **A PR exists** but there's no recorded approval of its commit (no record, or someone pushed): adopted as a blocked draft, and it says why.
+   - **No PR, but the branch holds work:** back to Ready, and the next implement continues from that branch (at the review if the code was done) instead of coding again.
+   - **Nothing saved, or you edited the spec since:** back to Ready to start over.
+   Each says why in a comment on the task. A merged or closed PR goes to Review for the sync below. Comments and fix tasks made from your feedback are safe to retry: devloop doesn't repeat a comment it already made, and an interrupted feedback triage finishes the same list of fix tasks without asking Claude again.
 1. **Sync.** For each task in Review, find the PR from the task's branch (see "Branch names" below; PRs opened on the old `claude/task-<id>` name are still found).
    - Open, and devloop is waiting on its CI: check the PR's commit (see "Verification" below). Otherwise nothing.
    - Merged into `develop`: one comment, "Merged into develop". The task stays in Review until `develop` reaches `main`. Tasks that depend on it can start now, since new work branches from `develop`.
