@@ -23,7 +23,7 @@ Success, `200`:
 | `transcript` | `captions`, `auto-captions` or `whisper`. Also written into the note's frontmatter |
 | `title`, `medium`, `duration_s`, `chars` | For logging and for the Todoist comment |
 
-Errors return `{"error": "..."}`: `400` bad request, `409` the same URL is already being fetched, `422` refused (private address, too long), `502` the site or Whisper failed, `504` timed out. n8n retries `409`, `408`, `425`, `429` and `5xx` with backoff, and marks the task failed at once on the rest. See [n8n-workflow.md](../../docs/n8n-workflow.md).
+Errors return `{"error": "..."}`: `400` bad request, `409` the same URL is already being fetched, `422` refused (private address, too long), `502` the site or Whisper failed, `504` timed out. n8n retries `409`, `408`, `425`, `429` and `5xx` with backoff, and marks the task failed at once on the rest. See [n8n-workflow.md](n8n-workflow.md).
 
 `GET /healthz` returns `{"ok": true}`.
 

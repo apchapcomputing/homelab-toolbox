@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   python:
-    name: Python (compile, devloop unit tests)
+    name: Python (compile, unit tests)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -32,6 +32,9 @@ jobs:
       - name: devloop unit tests
         # Needs git with SHA-256 support (2.29+) for the object-format test.
         run: python3 -m unittest discover -v -s apc-homelab/roles/devloop/tests
+
+      - name: agent job unit tests
+        run: python3 -m unittest discover -v -s apc-homelab/roles/agent/tests
 
       - name: n8n recovery tool unit tests
         run: python3 -m unittest discover -v -s apc-homelab/roles/pipeline/tests

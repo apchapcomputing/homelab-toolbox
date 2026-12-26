@@ -148,7 +148,7 @@ Open `https://rhel10-dell.your-tailnet.ts.net`, create the owner account, turn o
    Open each node with a warning and pick the credentials above.
 4. **Alerts.** Also import `apc-homelab/n8n-workflows/alert-on-error.json`, add a Telegram API credential,
    set the chat id, press Execute Workflow to receive the test message, and set it as the Error workflow of
-   `Todoist to inbox`. Steps in `docs/n8n-workflow.md`.
+   `Todoist to inbox`. Steps in [n8n-workflow.md](n8n-workflow.md).
 5. **Prove recovery before relying on it.** Confirm the n8n encryption key is in your password manager,
    then run a backup and a restore test, including one with the password-manager copy of the key
    (`--key-stdin`). Do not activate the workflow until `n8n-recovery status` exits 0.

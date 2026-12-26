@@ -1,15 +1,16 @@
 name: CI
 
-# Make this the required status check in branch protection. Agents and humans
-# get the same gate. Tests must run without real secrets: use dummy public env
-# values here, never production keys.
+# "Tests passed" is the required status check in branch protection on develop and main,
+# and the check devloop waits for before marking a PR ready. Agents and humans get the same gate.
+# Tests must run without real secrets: use dummy public env values here, never production keys.
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, develop]
 
 jobs:
   ci:
+    name: Tests passed
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

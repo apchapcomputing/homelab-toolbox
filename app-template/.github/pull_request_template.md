@@ -2,7 +2,7 @@
 
 ## Why
 
-Closes #
+Todoist task:
 
 ## How to check
 - [ ] Vercel preview works for the changed flow

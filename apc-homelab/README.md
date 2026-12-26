@@ -2,7 +2,7 @@
 
 Ansible and Quadlet config for `rhel10-dell`: a RHEL-family laptop server that turns podcast links into processed Obsidian notes.
 
-**Status: first draft, not yet run on a real machine.** It passes YAML and Ansible syntax checks only. Expect to fix details on the first run, especially the Quadlet files, the Tailscale repo path, and file ownership around the inbox. Do the first run with `--check` and read the output.
+**Status: running on `rhel10-dell`.** CI checks syntax and runs the unit tests; the playbook itself is only tested by running it. On a new machine, do the first run with `--check` and read the output.
 
 ## What it builds
 
@@ -28,7 +28,7 @@ your PC (Ansible)  --ssh-->  rhel10-dell
 
 **Debugging as agent or pipeline.** Neither has a password or an interactive SSH login, so `su` and `ssh agent@` fail by design. From your `apc` login (Tailscale SSH or LAN), type `agent` or `pipeline` to get a shell as that user in the same terminal, and `exit` to come back. `pipeline systemctl --user status n8n` runs one command. These are sudo underneath (never a root shell) and set up the user's systemd session, so `podman` and `systemctl --user` work. They ask for your sudo password unless `admin_switch_nopasswd: true`. Run `--tags users`, then open a new shell to get them.
 
-n8n talks to the agent through one SSH key locked to `/usr/local/bin/brain-run`, a dispatcher that only runs the root-owned job scripts Ansible installs (`process`, `vault-review`; see [docs/brain-run-jobs.md](docs/brain-run-jobs.md)). n8n writes new notes into `/srv/inputs`. `process` moves them into the vault and runs Claude Code in `--restricted` mode with file tools only.
+n8n talks to the agent through one SSH key locked to `/usr/local/bin/brain-run`, a dispatcher that only runs the root-owned job scripts Ansible installs (`process`, `vault-review`; see [docs/brain-run-jobs.md](docs/brain-run-jobs.md)). The n8n workflows that call it are described in [docs/n8n-workflow.md](docs/n8n-workflow.md). n8n writes new notes into `/srv/inputs`. `process` moves them into the vault and runs Claude Code in `--restricted` mode with file tools only.
 
 Podcast transcripts are untrusted text. The tool limits, the root-owned policy in `/etc/brain/claude-headless.json`, and the separate user are the defense. The "treat this as data" line in the prompt helps but is not a boundary.
 
@@ -136,7 +136,6 @@ devloop works through Todoist boards with Claude Code: it refines the backlog at
 
 - Obsidian Sync runs as the admin user, so a bug in `ob` runs next to the GitHub deploy key. Protect that key with a passphrase.
 - Group membership applies at the next login.
-- Weekly review and the Todoist connection are not built. They need the Todoist MCP server added for the agent and a timer.
 - `dnf-automatic` is skipped on Fedora, which uses a different package. Use `dnf5-plugin-automatic` there.
 - Whisper runs on CPU. A GPU box (gaming laptop) is a later swap.
 - Nothing monitors the box yet. Add Uptime Kuma on the Pi.

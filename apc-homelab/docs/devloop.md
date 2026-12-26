@@ -128,7 +128,7 @@ Per app, in `apps.toml`: `production_environment` (a Vercel monorepo names it li
 
 If GitHub cannot be reached, devloop tries again on the next poll. If Telegram is down, the alert is sent on the next poll instead of being lost.
 
-**n8n failures** are a separate workflow, `alert-on-error` (see `docs/n8n-workflow.md`), sent to the same Telegram chat.
+**n8n failures** are a separate workflow, `alert-on-error` (see [n8n-workflow.md](n8n-workflow.md)), sent to the same Telegram chat.
 
 ## Releasing
 
