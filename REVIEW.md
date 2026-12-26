@@ -9,7 +9,8 @@ Used by the Claude PR review workflow. Flag real problems only.
 - **Quadlet and systemd.** Rootless, least privilege, no `--privileged`, sensible bind mounts and ACLs. Containers restart when their unit changes.
 - **Agent sandbox.** Changes must not widen what the agent user can read, write or reach beyond the documented boundaries.
 - **Runbooks and docs.** Pasted command blocks contain no `exit` and no interactive sub-shells. Hostname is `rhel10-dell`. Docs match the code they describe.
-- **Workflows.** Anything under `ai-dev-workflows/` is a template and must not run in this repo. Workflows under `.github/` use least-privilege `permissions`.
+- **Workflows.** Anything under `app-template/` is a template and must not run in this repo. Workflows under `.github/` use least-privilege `permissions`.
+- **Agent tooling.** Files under `agent-tooling/` hold no tokens, keys or private hostnames. MCP configs reference secrets as `${ENV_VAR}` only. No vendored copies of third-party skills.
 
 ## Skip
 - Style nits that a linter would catch, unless they hide a bug.

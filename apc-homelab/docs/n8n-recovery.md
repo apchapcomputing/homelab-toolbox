@@ -205,7 +205,7 @@ why the key goes in the password manager before anything else (runbook step 6).
 
 ## Alerts, and what cannot be alerted
 
-The `Alert on error` workflow (`docs/n8n-workflow.md`) reports failed integrations. It runs inside n8n,
+The `Alert on error` workflow ([n8n-workflow.md](n8n-workflow.md)) reports failed integrations. It runs inside n8n,
 so it cannot report that n8n itself is down, or that the backup timer did not run. Two cheap guards:
 
 - Ansible prints the "NOT proven yet" warning on every run while `n8n-recovery status` fails.
