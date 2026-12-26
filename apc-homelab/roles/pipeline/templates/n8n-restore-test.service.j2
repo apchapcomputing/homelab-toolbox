@@ -1,0 +1,12 @@
+# Managed by Ansible (apc-homelab). Runs as the pipeline user's systemd (a user unit).
+[Unit]
+Description=Restore the newest n8n backup into a throwaway database and check it
+
+[Service]
+Type=oneshot
+Environment=N8N_BACKUP_DIR={{ n8n_backup_dir }}
+# The key is the Podman secret on this machine. To test the copy in your password manager instead,
+# run `n8n-recovery restore-test --key-stdin` by hand (docs/n8n-recovery.md).
+ExecStart=/usr/local/bin/n8n-recovery restore-test
+TimeoutStartSec=3600
+Nice=15

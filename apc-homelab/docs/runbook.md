@@ -146,14 +146,22 @@ Open `https://rhel10-dell.your-tailnet.ts.net`, create the owner account, turn o
    `cat n8n_to_agent` (PC). Then delete the private key file from the PC if you do not want it.
 3. **Import.** Workflows, Import from file: `apc-homelab/n8n-workflows/todoist-to-inbox.json`.
    Open each node with a warning and pick the credentials above.
-4. **Save the key backup.** Confirm the n8n encryption key is in your password manager.
+4. **Alerts.** Also import `apc-homelab/n8n-workflows/alert-on-error.json`, add a Telegram API credential,
+   set the chat id, press Execute Workflow to receive the test message, and set it as the Error workflow of
+   `Todoist to inbox`. Steps in `docs/n8n-workflow.md`.
+5. **Prove recovery before relying on it.** Confirm the n8n encryption key is in your password manager,
+   then run a backup and a restore test, including one with the password-manager copy of the key
+   (`--key-stdin`). Do not activate the workflow until `n8n-recovery status` exits 0.
+   Steps: [n8n-recovery.md](n8n-recovery.md).
 
 ## 11. First real test: the YouTube task
 
 1. Leave the other Todoist tasks alone (or move them out of the project for now).
 2. In n8n, open the workflow and press Execute Workflow.
-3. Watch the nodes. Expect: Get open tasks, Pick links, Fetch transcript (seconds, captions),
-   Make file, Write to inbox, Process (SSH), then the Todoist comment and completion.
+3. Watch the nodes. Expect: Get open tasks, Pick links, Get task, Check claim, Claim task,
+   Attempt, Fetch transcript (seconds, captions), Classify fetch, Route, Make file, Write to inbox,
+   Mark saved, Comment: saved to inbox, Process (SSH), Summary result, Comment: summary, Complete task.
+   In Todoist the task gets two comments: saved to inbox, then summarized.
 4. On the Dell:
 
 ```bash
@@ -163,8 +171,9 @@ sudo journalctl -u brain-run --no-pager -n 20
 
 5. In Obsidian on another device, the clipping should appear after sync with a summary and tags.
 
-If a step fails, open the failed node in n8n and paste me its error. A failed fetch leaves the
-Todoist task open with a `failed` label. A failed summary is retried by the hourly timer.
+If a step fails, open the failed node in n8n and paste me its error. A fetch that keeps failing (after
+up to 4 tries) leaves the Todoist task open with a `failed` label and a comment. A failed summary
+completes the task with a "Not summarized yet" comment and is retried by the hourly timer.
 
 ## 12. Then switch it on and test the hard ones
 
