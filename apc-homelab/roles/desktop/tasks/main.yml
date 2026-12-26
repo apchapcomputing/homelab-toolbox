@@ -14,7 +14,6 @@
     name:
       - "@Server with GUI"
       - gnome-remote-desktop
-      - gnome-tweaks
       - flatpak
     state: present
 
