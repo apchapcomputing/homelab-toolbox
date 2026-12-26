@@ -1,0 +1,95 @@
+---
+# GNOME on Wayland. Two modes (desktop_mode in group_vars/all.yml):
+#   local:  you sit at the laptop. GDM starts at boot.
+#   remote: lid closed, used from your PC over RDP on Tailscale (docs/desktop.md).
+# The firewall needs no change: tailscale0 is in the trusted zone, and RDP (3389) is not
+# opened in any other zone.
+- name: Check desktop_mode
+  ansible.builtin.assert:
+    that: desktop_mode in ['local', 'remote']
+    fail_msg: "desktop_mode must be 'local' or 'remote'."
+
+- name: Install the GNOME desktop
+  ansible.builtin.dnf:
+    name:
+      - "@Server with GUI"
+      - gnome-remote-desktop
+      - gnome-tweaks
+      - flatpak
+    state: present
+
+# The GUI starts at boot in both modes. Remote login over RDP needs GDM running.
+- name: Boot to the graphical target
+  ansible.builtin.file:
+    src: /usr/lib/systemd/system/graphical.target
+    dest: /etc/systemd/system/default.target
+    state: link
+    force: true
+
+- name: Enable GDM
+  ansible.builtin.systemd:
+    name: gdm
+    enabled: true
+
+- name: GDM settings
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible (apc-homelab).
+      [daemon]
+      WaylandEnable=true
+      {% if desktop_autologin | bool %}
+      AutomaticLoginEnable=true
+      AutomaticLogin={{ desktop_user }}
+      {% endif %}
+    dest: /etc/gdm/custom.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+# RDP is only for remote mode. The certificate and password are manual (docs/desktop.md).
+- name: Run the RDP service only in remote mode
+  ansible.builtin.systemd:
+    name: gnome-remote-desktop
+    enabled: "{{ desktop_mode == 'remote' }}"
+    state: "{{ 'started' if desktop_mode == 'remote' else 'stopped' }}"
+
+# VS Code from Microsoft's repo.
+- name: Install VS Code
+  when: desktop_install_vscode | bool
+  block:
+    - name: Trust the Microsoft signing key
+      ansible.builtin.rpm_key:
+        key: https://packages.microsoft.com/keys/microsoft.asc
+        state: present
+
+    - name: Add the VS Code repo
+      ansible.builtin.yum_repository:
+        name: vscode
+        description: Visual Studio Code
+        baseurl: https://packages.microsoft.com/yumrepos/vscode
+        gpgcheck: true
+        gpgkey: https://packages.microsoft.com/keys/microsoft.asc
+        enabled: true
+
+    - name: Install the code package
+      ansible.builtin.dnf:
+        name: code
+        state: present
+
+# Blender is not in the RHEL repos. Flathub's build is maintained by the Blender project.
+- name: Install Blender
+  when: desktop_install_blender | bool
+  block:
+    - name: Add the Flathub remote
+      community.general.flatpak_remote:
+        name: flathub
+        flatpakrepo_url: https://dl.flathub.org/repo/flathub.flatpakrepo
+        method: system
+        state: present
+
+    - name: Install Blender from Flathub
+      community.general.flatpak:
+        name: org.blender.Blender
+        remote: flathub
+        method: system
+        state: present

@@ -132,3 +132,11 @@ backup_deploy_key: "/home/{{ admin_user }}/.ssh/vaults_deploy"
 
 # Keep SSH open on the LAN until you have confirmed Tailscale SSH works.
 lan_ssh: true
+
+# Desktop (docs/desktop.md). GNOME on Wayland, started at boot.
+# local:  you sit at the laptop.  remote: lid closed, used over RDP on Tailscale.
+desktop_mode: local
+desktop_user: "{{ admin_user }}"
+desktop_autologin: false          # true skips the login screen. Anyone at the laptop then gets the session.
+desktop_install_vscode: true
+desktop_install_blender: true     # Flatpak from Flathub

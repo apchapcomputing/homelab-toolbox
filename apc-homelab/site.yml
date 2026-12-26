@@ -34,3 +34,10 @@
   roles:
     - role: devloop
       tags: [devloop]
+
+- name: Desktop (GNOME, VS Code, Blender)
+  hosts: homelab
+  become: true
+  roles:
+    - role: desktop
+      tags: [desktop]
