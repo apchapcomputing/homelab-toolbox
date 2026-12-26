@@ -1,0 +1,132 @@
+{
+  "name": "Alert on error",
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One alert per failing place, not one per failure. A workflow on a 5-minute schedule that breaks\n// would otherwise send 12 a hour. Same workflow + same node: once per 6 hours.\nconst WINDOW_MS = 6 * 3600 * 1000;\nconst e = $json;\nconst ex = e.execution ?? {};\nconst wf = e.workflow?.name ?? 'an n8n workflow';\nconst node = ex.lastNodeExecuted ?? e.trigger?.error?.node?.name ?? 'its trigger';\nconst raw = String(ex.error?.message ?? e.trigger?.error?.message ?? 'unknown error');\nconst message = raw.replace(/\\s+/g, ' ').trim().slice(0, 300);\nconst key = (e.workflow?.id ?? wf) + ':' + node;\n\nconst seen = ($getWorkflowStaticData('global').sent ??= {});\nconst now = Date.now();\nfor (const [k, t] of Object.entries(seen)) if (now - t > WINDOW_MS) delete seen[k];\nif (seen[key]) return [];\n\nlet hint = 'Open the execution to see which step failed.';\nif (/\\b40[13]\\b|unauthori[sz]ed|forbidden|invalid (token|credential)|authentication/i.test(raw)) {\n  hint = 'A token or password was probably refused. Check it under Credentials in n8n.';\n} else if (/ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNRESET|socket hang up|timed? ?out|handshake|no answer/i.test(raw)) {\n  hint = 'A service did not answer. On the Dell, as pipeline: systemctl --user status n8n fetcher whisper';\n} else if (/\\b429\\b|rate.?limit/i.test(raw)) {\n  hint = 'Rate limited. This usually clears by itself.';\n}\nconst esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nlet text = '<b>Needs you:</b> ' + esc(wf) + ' failed at ' + esc(node) + '\\n' + esc(message) + '\\n' + esc(hint);\nif (ex.url) text += '\\n' + esc(ex.url);\nreturn [{ json: { text, key } }];"
+      },
+      "name": "Format and throttle",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "REPLACE_WITH_YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false,
+          "disable_web_page_preview": true
+        }
+      },
+      "name": "Send to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        440,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "webhookId": "0b8f7c52-2d0e-4b5f-9d0e-6a3f1b7c4e02",
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Telegram bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Only a delivered alert starts the 6 hour quiet period. If Telegram refused it, fail loudly here\n// (the n8n execution list shows it) and the next failure tries again.\nconst r = $json;\nif (!r.ok) throw new Error('The alert was not delivered to Telegram: ' + String(r.error?.message ?? r.error ?? 'unknown'));\nconst seen = ($getWorkflowStaticData('global').sent ??= {});\nseen[$('Format and throttle').item.json.key] = Date.now();\nreturn [{ json: { sent: true } }];"
+      },
+      "name": "Remember",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Format and throttle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format and throttle": {
+      "main": [
+        [
+          {
+            "node": "Send to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to Telegram": {
+      "main": [
+        [
+          {
+            "node": "Remember",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {
+    "Error Trigger": [
+      {
+        "json": {
+          "execution": {
+            "id": "231",
+            "url": "https://your-n8n.example.ts.net/workflow/1/executions/231",
+            "retryOf": "34",
+            "error": {
+              "message": "Test alert: nothing is wrong. Todoist said 401 Unauthorized.",
+              "stack": ""
+            },
+            "lastNodeExecuted": "Get open tasks",
+            "mode": "trigger"
+          },
+          "workflow": {
+            "id": "1",
+            "name": "Test: Todoist to inbox"
+          }
+        }
+      }
+    ]
+  },
+  "active": false
+}

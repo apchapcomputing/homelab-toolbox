@@ -253,7 +253,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Decide what a fetcher answer means: ok, retry later, or give up.\nconst MAX_ATTEMPTS = 4;                       // 1 try + 3 retries\nconst BASE_S = 30;                            // waits of ~30 s, ~2 min, ~8 min (x4 each time, +-20%)\nconst TEMPORARY = new Set([408, 409, 425, 429, 500, 502, 503, 504]);\nlet s;\ntry { s = $('Attempt').item.json; } catch (e) { s = $('Attempt').last().json; }\nconst r = $json;\nconst base = { taskId: s.taskId, url: s.url, baseLabels: s.baseLabels, attempt: s.attempt };\nconst status = r.statusCode;                  // undefined: no answer at all (connection error, timeout)\nconst body = r.body && typeof r.body === 'object' ? r.body : {};\n\nif (status === 200 && body.note && body.filename) {\n  return { json: { ...base, route: 'ok', filename: body.filename, note: body.note, title: body.title, transcript: body.transcript } };\n}\n\nlet reason, temporary;\nif (status === undefined) {\n  reason = 'fetcher gave no answer: ' + String(r.error?.message ?? r.error ?? 'unknown');\n  temporary = true;\n} else if (status === 200) {\n  reason = 'fetcher answered without a note';\n  temporary = false;\n} else {\n  reason = 'fetcher ' + status + ': ' + String(body.error ?? '');\n  temporary = TEMPORARY.has(status);          // 400, 422 and the rest will fail the same way again\n}\nreason = reason.slice(0, 300);\n\nif (temporary && s.attempt < MAX_ATTEMPTS) {\n  let waitS = BASE_S * 4 ** (s.attempt - 1);\n  const retryAfter = Number(r.headers?.['retry-after']);\n  if (retryAfter > 0) waitS = Math.max(waitS, Math.min(retryAfter, 900));\n  waitS = Math.round(waitS * (0.8 + Math.random() * 0.4));\n  return { json: { ...base, route: 'retry', waitS, reason } };\n}\nconst message = (temporary ? 'Fetch failed after ' + s.attempt + ' attempts (' + reason + ').' : 'Fetch failed (' + reason + ').')\n  + ' Remove the failed label to retry.';\nreturn { json: { ...base, route: 'failed', failedLabels: [...s.baseLabels, 'failed'], message } };",
+        "jsCode": "// Decide what a fetcher answer means: ok, retry later, or give up.\nconst MAX_ATTEMPTS = 4;                       // 1 try + 3 retries\nconst BASE_S = 30;                            // waits of ~30 s, ~2 min, ~8 min (x4 each time, +-20%)\nconst TEMPORARY = new Set([408, 409, 425, 429, 500, 502, 503, 504]);\nlet s;\ntry { s = $('Attempt').item.json; } catch (e) { s = $('Attempt').last().json; }\nconst r = $json;\nconst base = { taskId: s.taskId, url: s.url, baseLabels: s.baseLabels, attempt: s.attempt };\nconst status = r.statusCode;                  // undefined: no answer at all (connection error, timeout)\nconst body = r.body && typeof r.body === 'object' ? r.body : {};\n\nif (status === 200 && body.note && body.filename) {\n  return { json: { ...base, route: 'ok', filename: body.filename, note: body.note, title: body.title, transcript: body.transcript } };\n}\n\nlet reason, temporary;\nif (status === undefined) {\n  reason = 'fetcher gave no answer: ' + String(r.error?.message ?? r.error ?? 'unknown');\n  temporary = true;\n} else if (status === 200) {\n  reason = 'fetcher answered without a note';\n  temporary = false;\n} else {\n  reason = 'fetcher ' + status + ': ' + String(body.error ?? '');\n  temporary = TEMPORARY.has(status);          // 400, 422 and the rest will fail the same way again\n}\nreason = reason.slice(0, 300);\n\nif (temporary && s.attempt < MAX_ATTEMPTS) {\n  let waitS = BASE_S * 4 ** (s.attempt - 1);\n  const retryAfter = Number(r.headers?.['retry-after']);\n  if (retryAfter > 0) waitS = Math.max(waitS, Math.min(retryAfter, 900));\n  waitS = Math.round(waitS * (0.8 + Math.random() * 0.4));\n  return { json: { ...base, route: 'retry', waitS, reason } };\n}\nconst message = (temporary ? 'Fetch failed after ' + s.attempt + ' attempts (' + reason + ').' : 'Fetch failed (' + reason + ').')\n  + ' Remove the failed label to retry.';\n// alert: the fetcher itself is the problem (down, erroring, out of retries), not this one link.\nreturn { json: { ...base, route: 'failed', alert: temporary, failedLabels: [...s.baseLabels, 'failed'], message } };",
         "mode": "runOnceForEachItem"
       },
       "name": "Classify fetch",
@@ -475,7 +475,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Both ways to fail end here: the fetch gave up (route 'failed'), or writing to the inbox failed.\nconst j = $json;\nif (j.route === 'failed') return { json: j };\nconst s = $('Classify fetch').item.json;\nconst why = String(j.error?.message ?? j.error ?? 'unknown').slice(0, 200);\nreturn { json: { taskId: s.taskId, failedLabels: [...s.baseLabels, 'failed'],\n  message: 'Fetched, but writing to the inbox failed (' + why + '). Remove the failed label to retry.' } };",
+        "jsCode": "// Both ways to fail end here: the fetch gave up (route 'failed'), or writing to the inbox failed.\nconst j = $json;\nif (j.route === 'failed') return { json: j };\nconst s = $('Classify fetch').item.json;\nconst why = String(j.error?.message ?? j.error ?? 'unknown').slice(0, 200);\nreturn { json: { taskId: s.taskId, alert: true, failedLabels: [...s.baseLabels, 'failed'],\n  message: 'Fetched, but writing to the inbox failed (' + why + '). Remove the failed label to retry.' } };",
         "mode": "runOnceForEachItem"
       },
       "name": "Failure",
@@ -543,6 +543,98 @@
       "maxTries": 3,
       "waitBetweenTries": 5000,
       "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Integration problem?",
+              "leftValue": "={{ $('Failure').item.json.alert === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Integration problem?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        3520,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "={{ 'Capture failed for Todoist task ' + $('Failure').item.json.taskId + ': ' + $('Failure').item.json.message }}"
+      },
+      "name": "Raise: capture failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        3740,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Summarized?",
+              "leftValue": "={{ $('Summary result').item.json.summarized === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Summarized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        4400,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "={{ 'Summary step failed for Todoist task ' + $('Summary result').item.json.taskId + ': ' + $('Summary result').item.json.message }}"
+      },
+      "name": "Raise: summary failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        4620,
+        0
+      ]
     }
   ],
   "connections": {
@@ -806,7 +898,25 @@
       "main": [
         [
           {
+            "node": "Summarized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarized?": {
+      "main": [
+        [
+          {
             "node": "One at a time",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Raise: summary failed",
             "type": "main",
             "index": 0
           }
@@ -837,6 +947,24 @@
     },
     "Comment: failed": {
       "main": [
+        [
+          {
+            "node": "Integration problem?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Integration problem?": {
+      "main": [
+        [
+          {
+            "node": "Raise: capture failed",
+            "type": "main",
+            "index": 0
+          }
+        ],
         [
           {
             "node": "One at a time",

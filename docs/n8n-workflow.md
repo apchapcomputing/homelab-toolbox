@@ -41,14 +41,54 @@ The fetcher's answer decides what happens:
   `Retry-After` header is honoured up to 15 min). The claim is held the whole time. After the last
   try the task gets `failed` and a comment that says how many attempts were made.
 - **Permanent** (`400`, `422` refused, `200` without a note, other `4xx`): `failed` straight away.
+  This is about that one link, so it is only a Todoist comment.
 - **Writing to the inbox fails:** `failed`, with the reason. The fetched note is not kept, so retrying fetches again.
 - **Summary fails:** the task is still completed. The note is saved and the hourly `brain-run.timer`
   retries the summary. The comment says so, so it does not look like a lost capture.
+
+**Telling you.** The failures that mean an integration is down end the run with an n8n error, which the
+`Alert on error` workflow below turns into one Telegram message: the fetcher not answering or out of
+retries, the inbox write failing, the summary step failing, and the Todoist task list failing after its
+3 tries. A bad link does not. The run stops at the first such failure, and the next poll (5 minutes
+later) carries on with the remaining tasks, since the failed one is labelled and skipped.
 
 Todoist's own calls (list, claim, comments, labels) retry 3 times, 5 s apart.
 If a claim cannot be written, the task is left alone until the next run.
 
 Task text is only ever used to pull out a URL. The fetcher refuses private addresses.
+
+## Alert on error
+
+`apc-homelab/n8n-workflows/alert-on-error.json` is one workflow with an Error Trigger. Any workflow that
+names it as its error workflow sends one Telegram message when it fails:
+
+> **Needs you:** Todoist to inbox failed at Get open tasks
+> Request failed with status code 401: Unauthorized
+> A token or password was probably refused. Check it under Credentials in n8n.
+> https://&lt;your n8n&gt;/workflow/…/executions/…
+
+It is throttled: the same workflow failing at the same node is reported once per 6 hours, so a 5-minute
+schedule that breaks sends one message, not twelve. The quiet period starts only after Telegram confirms
+the message; if Telegram refuses it, the alert workflow itself fails (visible in n8n's executions) and the
+next failure tries again.
+
+Nothing is exposed for this: n8n sends to Telegram, and nothing calls n8n.
+
+Setup:
+
+1. **Credential.** Credentials, Add, Telegram API, named `Telegram bot`. Use the devloop bot's token (the one
+   in `/etc/devloop/telegram-token`) so alerts arrive in the same chat. Two programs sending with one bot
+   is fine; only devloop reads its updates.
+2. **Import** the JSON. Open **Send to Telegram**, pick the credential and replace
+   `REPLACE_WITH_YOUR_TELEGRAM_CHAT_ID` with `devloop_telegram_chat_id` from `group_vars/all.yml`.
+3. **Test.** Press Execute Workflow. It runs on a pinned sample failure and sends a real message that says
+   "Test alert: nothing is wrong". If it arrives, delivery works. Pinned data is used only for manual runs.
+4. **Point workflows at it.** Open `Todoist to inbox`, then Settings (the three dots, top right), **Error
+   workflow**, choose `Alert on error`. Do the same for every future workflow. This is per workflow;
+   n8n has no global setting for it.
+
+The Error Trigger only fires for runs that started on their own (a schedule or a webhook). Executing a
+workflow by hand in the editor shows the error on screen and sends nothing.
 
 ## One-time setup
 
@@ -80,6 +120,10 @@ Todoist API v1 (`api.todoist.com/api/v1`); if import or a call complains, check 
 The Code nodes were run against stand-in data, which checks the decisions but not the n8n wiring.
 
 Things to check on the first real run:
+
+- **Alert throttling is stored in the alert workflow's static data**, which n8n saves for runs that start on
+  their own. If you see the same alert every 5 minutes, it is not being saved.
+- **`$('Failure').item`, `$('Summary result').item`** and the other paired-item lookups in the new nodes.
 
 - **The claim is not atomic.** Todoist has no compare-and-set, so two runs that read the same task within
   the same second could both claim it. The re-read narrows that to a gap of a second or so, and the fetcher
